@@ -92,6 +92,8 @@ class GeneralSettings(BaseModel):
     decision_confidence_threshold: int = Field(default=40, ge=0, le=100)
     #: 开启下根K线预期功能；关闭时不向模型请求该预测，节省 token
     enable_next_bar_prediction: bool = False
+    #: Manual follow-up chat mode: copy prompts to clipboard instead of calling the AI API.
+    manual_ai_mode: bool = False
 
     @field_validator("last_data_source", mode="before")
     @classmethod

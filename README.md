@@ -63,6 +63,10 @@ python -m pa_agent.main
 
 本项目采用 [GNU Affero General Public License v3.0 (AGPL-3.0)](LICENSE) 发布。
 
+## Manual AI Mode
+
+Manual AI Mode lets PA_Agent generate follow-up chat prompts without calling an external AI API. After a normal analysis is complete, enable `手动 AI 模式`, type a follow-up question, and PA_Agent copies a Markdown prompt to the clipboard. Paste it into ChatGPT, copy ChatGPT's answer, then click `导入追问回答`; the app displays the answer and saves it to the existing follow-up record.
+
 ---
 
 ## 打赏与支持

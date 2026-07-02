@@ -7,8 +7,9 @@ from PyQt6.QtWidgets import QTabWidget, QVBoxLayout, QWidget
 
 from pa_agent.gui.ai_stream_window import AIStreamPanel
 from pa_agent.gui.debug_widget import DebugWidget
-from pa_agent.gui.decision_panel import DecisionPanel
 from pa_agent.gui.decision_flow_viz import DecisionFlowVizPanel
+from pa_agent.gui.decision_memory_panel import DecisionMemoryPanel
+from pa_agent.gui.decision_panel import DecisionPanel
 from pa_agent.gui.decision_tree_panel import DecisionTreePanel
 from pa_agent.gui.future_trend_panel import FutureTrendPanel
 from pa_agent.gui.prompt_files_panel import PromptFilesPanel
@@ -36,12 +37,14 @@ class AISidebar(QWidget):
         self.decision_tree = DecisionTreePanel()
         self.decision_flow_viz = DecisionFlowVizPanel()
         self.future_trend = FutureTrendPanel()
+        self.decision_memory = DecisionMemoryPanel()
 
         self._tabs.addTab(self.stream, "实时")
         self._tabs.addTab(self.decision_tree, "决策树")
         self._tabs.addTab(self.decision_flow_viz, "决策树可视化")
         self._tabs.addTab(self.decision, "决策")
         self._tabs.addTab(self.future_trend, "未来走势预期")
+        self._tabs.addTab(self.decision_memory, "决策记忆")
         self._tabs.addTab(self.debug, "原始")
         self._tabs.addTab(self.prompt_files, "调试")
 
@@ -57,8 +60,9 @@ class AISidebar(QWidget):
     TAB_DECISION_FLOW = 2
     TAB_DECISION = 3
     TAB_FUTURE_TREND = 4   # new
-    TAB_RAW = 5            # was 4
-    TAB_DEBUG = 6          # was 5
+    TAB_DECISION_MEMORY = 5
+    TAB_RAW = 6
+    TAB_DEBUG = 7
 
     def focus_stream(self) -> None:
         """Switch to the live AI output tab (index 0)."""

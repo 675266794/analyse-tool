@@ -19,6 +19,11 @@ if TYPE_CHECKING:
     from pa_agent.records.pending_writer import PendingWriter
 
 from pa_agent.ai.deepseek_client import AIReply
+from pa_agent.manual_ai.followup import (
+    ManualFollowupSession,
+    format_followup_messages_for_manual_ai,
+    import_followup_answer_text,
+)
 from pa_agent.records.schema import AnalysisRecord, FollowupTurn
 from pa_agent.util.threading import CancelToken
 from pa_agent.util.timefmt import now_local_ms
@@ -104,6 +109,7 @@ class FreeChatSession:
 
         # Derived record ID used as the JSONL sidecar basename.
         self._record_id: str = _derive_record_id(base_record)
+        self._manual_pending: ManualFollowupSession | None = None
 
         # ── Pre-build stable prefix (cached for all turns in this session) ────
         # These three messages are byte-for-byte identical across every turn of
@@ -254,6 +260,105 @@ class FreeChatSession:
 
         return prefix
 
+    def _build_history_for_user(self, user_text: str) -> list[dict]:
+        """Build the API-style follow-up messages for a new user turn."""
+        history_for_api: list[dict] = list(self._cached_prefix)
+
+        preserve_mimo = False
+        if self._settings is not None:
+            from pa_agent.ai.mimo_compat import is_mimo_provider
+
+            provider = getattr(self._settings, "provider", None)
+            if provider is not None:
+                preserve_mimo = is_mimo_provider(
+                    getattr(provider, "base_url", ""),
+                    getattr(provider, "model", ""),
+                )
+        for msg in self._history_full:
+            if msg["role"] == "user":
+                history_for_api.append({"role": "user", "content": msg["content"]})
+            elif msg["role"] == "assistant":
+                assistant_msg: dict = {"role": "assistant", "content": msg["content"]}
+                if (self.keep_reasoning_in_resend or preserve_mimo) and msg.get(
+                    "reasoning_content"
+                ):
+                    assistant_msg["reasoning_content"] = msg["reasoning_content"]
+                history_for_api.append(assistant_msg)
+
+        user_content = user_text
+        if self._kline_snapshot_fn is not None:
+            try:
+                kline_table = self._kline_snapshot_fn()
+                if kline_table:
+                    user_content = (
+                        "## Current chart K-line data "
+                        "(refreshed/frozen when the follow-up was sent)\n\n"
+                        f"{kline_table}\n\n"
+                        f"---\n\n{user_text}"
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("kline_snapshot_fn failed: %s", exc)
+
+        history_for_api.append({"role": "user", "content": user_content})
+        return history_for_api
+
+    def build_manual_followup_prompt(self, user_text: str) -> ManualFollowupSession:
+        """Create and store a manual follow-up prompt without calling the API."""
+        self._turn += 1
+        history_for_api = self._build_history_for_user(user_text)
+        prompt_markdown = format_followup_messages_for_manual_ai(history_for_api)
+        session = ManualFollowupSession(
+            turn=self._turn,
+            question=user_text,
+            prompt_markdown=prompt_markdown,
+            messages=history_for_api,
+        )
+        self._manual_pending = session
+        return session
+
+    def import_manual_followup_answer(self, clipboard_text: str) -> FollowupTurn:
+        """Persist a clipboard follow-up answer as plain text."""
+        if self._manual_pending is None:
+            raise ValueError("No pending manual follow-up prompt. Send a question first.")
+
+        answer = import_followup_answer_text(clipboard_text)
+        pending = self._manual_pending
+
+        followup_turn = FollowupTurn(
+            turn=pending.turn,
+            ts_ms=now_local_ms(),
+            user=pending.question,
+            ai_content=answer,
+            ai_reasoning=None,
+            usage={
+                "prompt_tokens": 0,
+                "cached_prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "manual": True,
+                "source": "clipboard",
+            },
+            cancelled=False,
+        )
+        self._pending_writer.append_followup(self._record_id, followup_turn)
+        self._history_full.append({"role": "user", "content": pending.question})
+        self._history_full.append(
+            {
+                "role": "assistant",
+                "content": answer,
+                "reasoning_content": None,
+            }
+        )
+        pending.answer = answer
+        self._manual_pending = None
+        return followup_turn
+
+    def clear_manual_followup_pending(self) -> None:
+        """Discard the currently pending manual follow-up turn, if any."""
+        if self._manual_pending is not None:
+            self._turn = max(0, self._turn - 1)
+        self._manual_pending = None
+
     def send(
         self,
         user_text: str,
@@ -284,45 +389,7 @@ class FreeChatSession:
         turn_number = self._turn
 
         # ── 1. Build history_for_api ──────────────────────────────────────────
-        history_for_api: list[dict] = list(self._cached_prefix)  # copy stable prefix
-
-        # Previous free-chat turns from history_full
-        preserve_mimo = False
-        if self._settings is not None:
-            from pa_agent.ai.mimo_compat import is_mimo_provider
-
-            provider = getattr(self._settings, "provider", None)
-            if provider is not None:
-                preserve_mimo = is_mimo_provider(
-                    getattr(provider, "base_url", ""),
-                    getattr(provider, "model", ""),
-                )
-        for msg in self._history_full:
-            if msg["role"] == "user":
-                history_for_api.append({"role": "user", "content": msg["content"]})
-            elif msg["role"] == "assistant":
-                assistant_msg: dict = {"role": "assistant", "content": msg["content"]}
-                if (self.keep_reasoning_in_resend or preserve_mimo) and msg.get(
-                    "reasoning_content"
-                ):
-                    assistant_msg["reasoning_content"] = msg["reasoning_content"]
-                history_for_api.append(assistant_msg)
-
-        # New user message — prepend latest K-line snapshot if available
-        user_content = user_text
-        if self._kline_snapshot_fn is not None:
-            try:
-                kline_table = self._kline_snapshot_fn()
-                if kline_table:
-                    user_content = (
-                        "## 当前图表K线数据（发送追问时已刷新并冻结图表，与屏幕一致）\n\n"
-                        f"{kline_table}\n\n"
-                        f"---\n\n{user_text}"
-                    )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("kline_snapshot_fn failed: %s", exc)
-
-        history_for_api.append({"role": "user", "content": user_content})
+        history_for_api = self._build_history_for_user(user_text)
 
         # ── 2. Resolve reasoning_effort ───────────────────────────────────────
         reasoning_effort = "max"

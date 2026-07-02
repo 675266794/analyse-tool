@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Optional
 from PyQt6.QtCore import QThread, pyqtSignal, QObject
 from PyQt6.QtGui import QColor, QFont, QTextCharFormat, QTextCursor
 from PyQt6.QtWidgets import (
+    QApplication,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -69,6 +70,8 @@ class _ChatWorker(QThread):
 class AIStreamPanel(QWidget):
     """Live stream viewer: reasoning when present, else streamed answer text."""
 
+    status_message = pyqtSignal(str)
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._session: Optional["FreeChatSession"] = None
@@ -77,6 +80,8 @@ class AIStreamPanel(QWidget):
         self._sending = False
         self._red_warned = False
         self._settings: Optional["Settings"] = None
+        self._manual_followup_enabled = False
+        self._manual_followup_prompt: str | None = None
 
         self._stage: str = ""
         self._reasoning_chars = 0
@@ -221,16 +226,64 @@ class AIStreamPanel(QWidget):
         self._clear_output_btn.setToolTip("清空上方\u201c思考过程\u201d窗口内容，不影响当前会话")
         self._clear_output_btn.clicked.connect(self.clear_stream_output)
         button_col.addWidget(self._clear_output_btn)
+
+        self._manual_import_btn = QPushButton("导入追问回答")
+        self._manual_import_btn.setMinimumWidth(96)
+        self._manual_import_btn.setToolTip("从剪贴板导入 ChatGPT 的追问回答，不调用 AI API")
+        self._manual_import_btn.clicked.connect(self._on_import_manual_followup_answer)
+        button_col.addWidget(self._manual_import_btn)
+
+        self._manual_copy_prompt_btn = QPushButton("重复制Prompt")
+        self._manual_copy_prompt_btn.setMinimumWidth(96)
+        self._manual_copy_prompt_btn.setToolTip("重新复制上一条手动追问 Prompt")
+        self._manual_copy_prompt_btn.clicked.connect(self._on_copy_manual_followup_prompt)
+        button_col.addWidget(self._manual_copy_prompt_btn)
+
+        self._manual_reset_btn = QPushButton("重置手动追问")
+        self._manual_reset_btn.setMinimumWidth(96)
+        self._manual_reset_btn.setToolTip("取消当前等待导入的手动追问")
+        self._manual_reset_btn.clicked.connect(self._on_reset_manual_followup)
+        button_col.addWidget(self._manual_reset_btn)
+
         button_col.addStretch()
         row.addLayout(button_col)
+        self._refresh_manual_followup_controls()
         return box
 
     def bind_settings(self, settings: Optional["Settings"]) -> None:
         self._settings = settings
         self._apply_stream_font()
+        self.set_manual_followup_enabled(
+            bool(getattr(getattr(settings, "general", None), "manual_ai_mode", False))
+        )
         self._refresh_mode_label()
 
+    def set_manual_followup_enabled(self, enabled: bool) -> None:
+        self._manual_followup_enabled = bool(enabled)
+        self._refresh_mode_label()
+        self._refresh_manual_followup_controls()
+
+    def _refresh_manual_followup_controls(self) -> None:
+        widgets = [
+            getattr(self, "_manual_import_btn", None),
+            getattr(self, "_manual_copy_prompt_btn", None),
+            getattr(self, "_manual_reset_btn", None),
+        ]
+        for widget in widgets:
+            if widget is not None:
+                widget.setVisible(self._manual_followup_enabled)
+        has_prompt = bool(self._manual_followup_prompt)
+        if getattr(self, "_manual_import_btn", None) is not None:
+            self._manual_import_btn.setEnabled(self._manual_followup_enabled and has_prompt)
+        if getattr(self, "_manual_copy_prompt_btn", None) is not None:
+            self._manual_copy_prompt_btn.setEnabled(self._manual_followup_enabled and has_prompt)
+        if getattr(self, "_manual_reset_btn", None) is not None:
+            self._manual_reset_btn.setEnabled(self._manual_followup_enabled and has_prompt)
+
     def _refresh_mode_label(self) -> None:
+        if self._manual_followup_enabled:
+            self._mode_label.setText("Manual follow-up mode: prompts are copied to clipboard")
+            return
         if self._settings is None:
             self._mode_label.setText("")
             return
@@ -431,6 +484,7 @@ class AIStreamPanel(QWidget):
         self._phase_label.setText(f"✓ {title} — 完成 ({elapsed:.1f}s) · {detail}")
 
     def clear(self) -> None:
+        self._manual_followup_prompt = None
         self._reasoning_edit.clear()
         self._reasoning_chars = 0
         self._content_chars = 0
@@ -447,6 +501,7 @@ class AIStreamPanel(QWidget):
         self._progress_bar.setStyleSheet(_STYLE_NORMAL)
         self._token_label.setText("—")
         self._red_warned = False
+        self._refresh_manual_followup_controls()
 
     def clear_stream_output(self) -> None:
         """Clear only the visible live output pane and local text counters."""
@@ -469,6 +524,7 @@ class AIStreamPanel(QWidget):
         self.set_input_enabled(False)
         self._session = None
         self._cancel_token = None
+        self._manual_followup_prompt = None
         self.clear()
 
     def on_record_saved(self) -> None:
@@ -477,6 +533,7 @@ class AIStreamPanel(QWidget):
     def set_input_enabled(self, enabled: bool) -> None:
         self._input_edit.setEnabled(enabled)
         self._send_btn.setEnabled(enabled)
+        self._refresh_manual_followup_controls()
 
     def set_session(
         self,
@@ -485,6 +542,7 @@ class AIStreamPanel(QWidget):
     ) -> None:
         self._session = session
         self._cancel_token = cancel_token
+        self._refresh_manual_followup_controls()
 
     def update_token_display(self, data: dict) -> None:
         context_used = data.get("context_used", 0)
@@ -581,6 +639,9 @@ class AIStreamPanel(QWidget):
         text = self._input_edit.text().strip()
         if not text:
             return
+        if self._manual_followup_enabled:
+            self._on_send_manual_followup(text)
+            return
         from pa_agent.util.threading import CancelToken
 
         self._cancel_token = CancelToken()
@@ -656,3 +717,69 @@ class AIStreamPanel(QWidget):
         )
         self._input_edit.setEnabled(True)
         self._worker = None
+
+    def _on_send_manual_followup(self, text: str) -> None:
+        if self._session is None:
+            QMessageBox.information(self, "Manual AI Mode", "请先完成一次分析，再使用手动追问。")
+            return
+        try:
+            manual_session = self._session.build_manual_followup_prompt(text)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "Manual AI Mode", f"生成手动追问 Prompt 失败：{exc}")
+            return
+
+        self._manual_followup_prompt = manual_session.prompt_markdown
+        QApplication.clipboard().setText(manual_session.prompt_markdown)
+        self._input_edit.clear()
+
+        self._begin_stage("chat", "追问")
+        self._append_user_message(text)
+        self._append_stream_text_for_stage(
+            "chat",
+            "\n[Manual AI Mode] Follow-up prompt copied to clipboard. "
+            "Paste it into ChatGPT, copy the answer, then click 导入追问回答.\n",
+            kind="content",
+        )
+        self._phase_label.setText("手动 AI：追问 Prompt 已复制，等待导入回答")
+        self.status_message.emit(
+            "手动 AI：追问 Prompt 已复制到剪贴板。请粘贴到 ChatGPT，复制回答后点击“导入追问回答”。"
+        )
+        self._refresh_manual_followup_controls()
+
+    def _on_import_manual_followup_answer(self) -> None:
+        if self._session is None:
+            QMessageBox.information(self, "Manual AI Mode", "请先完成一次分析，再导入追问回答。")
+            return
+        if not self._manual_followup_prompt:
+            QMessageBox.information(self, "Manual AI Mode", "没有等待导入的手动追问 Prompt。")
+            return
+        clipboard_text = QApplication.clipboard().text()
+        try:
+            turn = self._session.import_manual_followup_answer(clipboard_text)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.warning(self, "Manual AI Mode", f"导入追问回答失败：{exc}")
+            self.status_message.emit(f"手动 AI：导入追问回答失败：{exc}")
+            return
+
+        self._manual_followup_prompt = None
+        if turn.ai_content:
+            self._append_stream_text_for_stage("chat", turn.ai_content, kind="content")
+        self._end_stage("追问", stage="chat")
+        self._phase_label.setText("手动 AI：追问回答已导入并保存")
+        self.status_message.emit("手动 AI：追问回答已从剪贴板导入并保存。")
+        self._refresh_manual_followup_controls()
+
+    def _on_copy_manual_followup_prompt(self) -> None:
+        if not self._manual_followup_prompt:
+            QMessageBox.information(self, "Manual AI Mode", "没有可重新复制的手动追问 Prompt。")
+            return
+        QApplication.clipboard().setText(self._manual_followup_prompt)
+        self.status_message.emit("手动 AI：上一条追问 Prompt 已重新复制到剪贴板。")
+
+    def _on_reset_manual_followup(self) -> None:
+        if self._session is not None and hasattr(self._session, "clear_manual_followup_pending"):
+            self._session.clear_manual_followup_pending()
+        self._manual_followup_prompt = None
+        self._phase_label.setText("手动 AI：已重置当前追问会话")
+        self.status_message.emit("手动 AI：已重置当前追问会话。")
+        self._refresh_manual_followup_controls()

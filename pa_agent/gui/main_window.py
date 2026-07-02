@@ -7,6 +7,7 @@ from typing import Any
 from PyQt6.QtCore import QThread, QTimer, pyqtSignal, QObject
 from PyQt6.QtGui import QAction, QCloseEvent, QShowEvent
 from PyQt6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QFileDialog,
@@ -230,6 +231,7 @@ class MainWindow(QMainWindow):
         self._last_stage1_diagnosis: dict | None = None
         self._last_analysis_record: Any = None
         self._last_analysis_frame: Any = None  # KlineFrame of the most recent analysis
+        self._manual_two_stage_session: Any = None
         self._demo_mode = False
         self._demo_mode_kind: str | None = None  # manual | auto
         self._demo_record_path: str | None = None
@@ -251,6 +253,7 @@ class MainWindow(QMainWindow):
         self._connect_event_bus()
         self._update_ai_mode_label()
         self._sync_submit_button_state()
+        self._refresh_decision_memory()
 
     # ── UI construction ───────────────────────────────────────────────────────
 
@@ -273,6 +276,13 @@ class MainWindow(QMainWindow):
         self._future_trend_panel = self._ai_sidebar.future_trend
         self._decision_tree_panel = self._ai_sidebar.decision_tree
         self._decision_flow_viz_panel = self._ai_sidebar.decision_flow_viz
+        self._decision_memory_panel = self._ai_sidebar.decision_memory
+        self._decision_memory_panel.record_activated.connect(
+            self._restore_decision_memory_record
+        )
+        self._decision_memory_panel.refresh_requested.connect(
+            self._refresh_decision_memory
+        )
 
         # Auto demo: when flow playback ends, return to stream tab.
         try:
@@ -296,6 +306,11 @@ class MainWindow(QMainWindow):
         self._demo_mode_label.hide()
         self._status_bar.addWidget(self._demo_mode_label, 1)
         self._status_bar.showMessage("就绪")
+        try:
+            self._stream_panel.status_message.connect(self._status_bar.showMessage)
+        except Exception:  # noqa: BLE001
+            pass
+        self._refresh_manual_ai_controls()
         self._refresh_api_key_ui_state()
 
         # ── Menu bar ─── 顶层直接触发按钮 + 演示模式下拉 ────────────────────
@@ -487,6 +502,31 @@ class MainWindow(QMainWindow):
         self._wait_close_countdown_label.setMinimumWidth(100)
         ctrl_layout.addWidget(self._wait_close_countdown_label)
 
+        self._manual_ai_mode_checkbox = QCheckBox("手动 AI 模式")
+        self._manual_ai_mode_checkbox.setChecked(
+            bool(getattr(_settings.general, "manual_ai_mode", False)) if _settings is not None else False
+        )
+        self._manual_ai_mode_checkbox.setToolTip(
+            "开启后，提交分析会生成阶段一/阶段二 Prompt 并使用剪贴板导入结果，不调用 AI API。"
+        )
+        self._manual_ai_mode_checkbox.stateChanged.connect(self._on_manual_ai_mode_changed)
+        ctrl_layout.addWidget(self._manual_ai_mode_checkbox)
+
+        self._manual_import_stage1_btn = QPushButton("导入阶段一结果")
+        self._manual_import_stage1_btn.setToolTip("从剪贴板导入 ChatGPT 返回的阶段一 JSON")
+        self._manual_import_stage1_btn.clicked.connect(self._on_manual_import_stage1)
+        ctrl_layout.addWidget(self._manual_import_stage1_btn)
+
+        self._manual_import_stage2_btn = QPushButton("导入阶段二结果")
+        self._manual_import_stage2_btn.setToolTip("从剪贴板导入 ChatGPT 返回的阶段二 JSON")
+        self._manual_import_stage2_btn.clicked.connect(self._on_manual_import_stage2)
+        ctrl_layout.addWidget(self._manual_import_stage2_btn)
+
+        self._manual_copy_prompt_btn = QPushButton("重复制Prompt")
+        self._manual_copy_prompt_btn.setToolTip("重新复制手动 AI 当前阶段的 Prompt")
+        self._manual_copy_prompt_btn.clicked.connect(self._on_manual_copy_prompt)
+        ctrl_layout.addWidget(self._manual_copy_prompt_btn)
+
         self._submit_btn = QPushButton("提交分析")
         self._submit_btn.setObjectName("primaryButton")
         self._submit_btn.setMinimumWidth(100)
@@ -626,6 +666,7 @@ class MainWindow(QMainWindow):
         # Timer no longer auto-triggers symbol switch on text change.
         # It is kept for _update_symbol_data_alert debouncing only.
         self._symbol_switch_timer.timeout.connect(self._update_symbol_data_alert)
+        self._symbol_switch_timer.timeout.connect(self._refresh_decision_memory)
         self._symbol_combo.currentTextChanged.connect(self._on_symbol_combo_text_changed)
         sym_line = self._symbol_combo.lineEdit()
         if sym_line is not None:
@@ -1235,6 +1276,7 @@ class MainWindow(QMainWindow):
         if self._symbol_switch_timer is not None:
             self._symbol_switch_timer.stop()
         self._update_symbol_data_alert()
+        self._refresh_decision_memory()
 
     def _flush_deferred_symbol_switch(self) -> None:
         pending = self._pending_symbol_switch
@@ -1849,6 +1891,7 @@ class MainWindow(QMainWindow):
             # status bar but do NOT auto-trigger analysis; the user decides
             # when to submit.
             self._check_auto_incremental(new_symbol, new_tf)
+            self._refresh_decision_memory()
             # Ensure the flag is always cleared after the check so the next
             # frame_ready signal does not unexpectedly fire analysis.
             self._auto_incremental_pending = False
@@ -1923,6 +1966,50 @@ class MainWindow(QMainWindow):
                 self._clear_pending_bar_close_wait()
             self._status_bar.showMessage("已取消等待K线收盘")
         self._update_wait_close_countdown_display()
+
+    def _on_manual_ai_mode_changed(self, _state: int) -> None:
+        enabled = bool(self._manual_ai_mode_checkbox.isChecked())
+        settings = getattr(self._ctx, "settings", None)
+        if settings is not None:
+            try:
+                settings.general.manual_ai_mode = enabled
+                from pa_agent.config.settings import save_settings
+
+                save_settings(settings)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to persist manual_ai_mode: %s", exc)
+        panel = getattr(self, "_stream_panel", None)
+        if panel is not None and hasattr(panel, "set_manual_followup_enabled"):
+            panel.set_manual_followup_enabled(enabled)
+        self._refresh_manual_ai_controls()
+        self._refresh_api_key_ui_state()
+        if enabled:
+            self._status_bar.showMessage("手动 AI 模式已开启：提交分析将复制阶段一 Prompt")
+        else:
+            self._status_bar.showMessage("手动 AI 模式已关闭：提交分析恢复 API 流程")
+
+    def _manual_ai_mode_enabled(self) -> bool:
+        cb = getattr(self, "_manual_ai_mode_checkbox", None)
+        if cb is not None:
+            return bool(cb.isChecked())
+        settings = getattr(self._ctx, "settings", None)
+        return bool(getattr(getattr(settings, "general", None), "manual_ai_mode", False))
+
+    def _refresh_manual_ai_controls(self) -> None:
+        enabled = self._manual_ai_mode_enabled()
+        session = getattr(self, "_manual_two_stage_session", None)
+        has_stage1_prompt = bool(session and getattr(session, "step", "") == "stage1_prompt_copied")
+        has_stage2_prompt = bool(session and getattr(session, "step", "") == "stage2_prompt_copied")
+        for name in ("_manual_import_stage1_btn", "_manual_import_stage2_btn", "_manual_copy_prompt_btn"):
+            widget = getattr(self, name, None)
+            if widget is not None:
+                widget.setVisible(enabled)
+        if getattr(self, "_manual_import_stage1_btn", None) is not None:
+            self._manual_import_stage1_btn.setEnabled(enabled and has_stage1_prompt)
+        if getattr(self, "_manual_import_stage2_btn", None) is not None:
+            self._manual_import_stage2_btn.setEnabled(enabled and has_stage2_prompt)
+        if getattr(self, "_manual_copy_prompt_btn", None) is not None:
+            self._manual_copy_prompt_btn.setEnabled(enabled and bool(session and getattr(session, "last_prompt", "")))
 
     def _refresh_last_forming_ts(self) -> None:
         """Snapshot newest forming bar ts_open for countdown display."""
@@ -2627,11 +2714,389 @@ class MainWindow(QMainWindow):
         '增量分析' and we honour that by passing force_incremental=True so
         the user never needs a separate button.
         """
+        if self._manual_ai_mode_enabled():
+            self._begin_manual_analysis(force_incremental=self._incremental_available)
+            return
         self._begin_submit_analysis(force_incremental=self._incremental_available)
 
     def _on_submit_incremental_analysis(self) -> None:
         """Handle the '增量分析' button click — always try incremental mode."""
+        if self._manual_ai_mode_enabled():
+            self._begin_manual_analysis(force_incremental=True)
+            return
         self._begin_submit_analysis(force_incremental=True)
+
+    def _begin_manual_analysis(self, *, force_incremental: bool) -> None:
+        """Start manual clipboard analysis by generating Stage 1 prompt."""
+        if not self._can_submit():
+            return
+        self._auto_incremental_pending = False
+        self._manual_two_stage_session = None
+
+        data_source = getattr(self._ctx, "data_source", None)
+        if data_source is not None:
+            new_symbol = self._symbol_combo.currentText().strip()
+            new_tf = self._tf_combo.currentText().strip()
+            cur_symbol = str(getattr(data_source, "_symbol", "") or "").strip()
+            cur_tf = str(getattr(data_source, "_timeframe", "") or "").strip()
+            if new_symbol and (new_symbol != cur_symbol or new_tf != cur_tf):
+                self._on_symbol_or_tf_changed(new_symbol, new_tf)
+                return
+
+        symbol = self._symbol_combo.currentText().strip()
+        timeframe = self._tf_combo.currentText()
+        bar_count = self._analysis_bar_count()
+        snapshot_bars = self._bars_for_analysis_submit(bar_count)
+        if snapshot_bars is None or not self._bars_sufficient_for_analysis(snapshot_bars, bar_count):
+            self._start_manual_analysis_async_fetch(
+                symbol,
+                timeframe,
+                bar_count,
+                force_incremental=force_incremental,
+            )
+            return
+        self._start_manual_analysis_with_bars(
+            symbol,
+            timeframe,
+            bar_count,
+            snapshot_bars,
+            force_incremental=force_incremental,
+        )
+
+    def _start_manual_analysis_async_fetch(
+        self,
+        symbol: str,
+        timeframe: str,
+        bar_count: int,
+        *,
+        force_incremental: bool = False,
+    ) -> None:
+        data_source = getattr(self._ctx, "data_source", None)
+        if data_source is None or not getattr(data_source, "_connected", False):
+            self._status_bar.showMessage("数据源未连接")
+            return
+        self._cancel_snapshot_fetch_worker()
+        from pa_agent.data.snapshot import INDICATOR_WARMUP_BARS
+        from pa_agent.gui.snapshot_worker import SnapshotFetchWorker
+
+        self._status_bar.showMessage("手动 AI：正在后台获取K线…")
+        worker = SnapshotFetchWorker(data_source, bar_count + INDICATOR_WARMUP_BARS + 5, parent=None)
+        fetch_id = object()
+        self._snapshot_fetch_id = fetch_id
+        self._snapshot_fetch_worker = worker
+
+        def _on_bars(bars: list) -> None:
+            if getattr(self, "_snapshot_fetch_id", None) is not fetch_id or not _qobject_alive(self):
+                return
+            self._snapshot_fetch_worker = None
+            if not self._bars_sufficient_for_analysis(bars, bar_count):
+                self._status_bar.showMessage("数据不足，请等待图表刷新后再提交")
+                return
+            self._last_frame_ready_bars = list(bars)
+            self._start_manual_analysis_with_bars(
+                symbol,
+                timeframe,
+                bar_count,
+                bars,
+                force_incremental=force_incremental,
+            )
+
+        def _on_fail(msg: str) -> None:
+            if getattr(self, "_snapshot_fetch_id", None) is not fetch_id or not _qobject_alive(self):
+                return
+            self._snapshot_fetch_worker = None
+            self._status_bar.showMessage(msg or "获取K线失败")
+
+        worker.bars_ready.connect(_on_bars)
+        worker.failed.connect(_on_fail)
+        worker.start()
+
+    def _start_manual_analysis_with_bars(
+        self,
+        symbol: str,
+        timeframe: str,
+        bar_count: int,
+        snapshot_bars: Any,
+        *,
+        force_incremental: bool = False,
+    ) -> None:
+        from pa_agent.ai.decision_nodes import check_preflight_data
+        from pa_agent.manual_ai.two_stage import ManualTwoStageSession, format_messages_for_manual_ai
+        from pa_agent.orchestrator.two_stage import _build_empty_record
+
+        self._sync_buffer_from_snapshot_bars(snapshot_bars)
+        frame = self._take_snapshot(symbol, timeframe, bar_count, bars_raw=snapshot_bars)
+        if frame is None:
+            self._status_bar.showMessage("数据不足，请等待图表刷新后再提交")
+            return
+
+        pf = check_preflight_data(frame)
+        if not pf.ok:
+            self._status_bar.showMessage(f"手动 AI：数据闸门未通过：{pf.reason}")
+            QMessageBox.warning(self, "手动 AI 模式", pf.reason)
+            return
+
+        assembler = getattr(self._ctx, "assembler", None)
+        if assembler is None:
+            self._status_bar.showMessage("Prompt 组装器未就绪")
+            return
+
+        previous_record, incremental_new_bar_count, _detail = self._find_incremental_base_record(
+            frame,
+            symbol,
+            timeframe,
+            force_incremental=force_incremental,
+        )
+        if force_incremental and previous_record is None:
+            reason = self._incremental_unavailable_reason(frame, symbol, timeframe)
+            self._status_bar.showMessage(reason)
+            QMessageBox.warning(self, "无法增量分析", reason)
+            return
+
+        settings = getattr(self._ctx, "settings", None)
+        analysis_mode = str(getattr(getattr(settings, "general", None), "analysis_mode", "original") or "original")
+        if previous_record is not None and incremental_new_bar_count is not None:
+            messages_s1 = assembler.build_incremental_stage1(
+                frame,
+                previous_record,
+                incremental_new_bar_count,
+                analysis_mode=analysis_mode,
+                provider_settings=getattr(settings, "provider", None),
+            )
+        else:
+            messages_s1 = assembler.build_stage1(frame, analysis_mode=analysis_mode)
+
+        record = _build_empty_record(frame, settings)
+        prompt = format_messages_for_manual_ai("stage1", messages_s1)
+        session = ManualTwoStageSession(
+            frame=frame,
+            record=record,
+            previous_record=previous_record,
+            incremental_new_bar_count=incremental_new_bar_count,
+            stage1_messages=messages_s1,
+            stage1_prompt_markdown=prompt,
+            step="stage1_prompt_copied",
+            last_prompt=prompt,
+        )
+        self._manual_two_stage_session = session
+        QApplication.clipboard().setText(prompt)
+
+        self._last_analysis_frame = frame
+        self._chart_widget.set_frame_now(frame, fit_view=True)
+        self._set_chart_refresh_paused(True)
+        self._analysis_in_progress = True
+        self._last_analysis_had_error = False
+        self._update_submit_button_state()
+        self._ai_sidebar.focus_stream()
+        panel = getattr(self, "_stream_panel", None)
+        if panel is not None:
+            panel.clear()
+            panel.on_stage_prompt_ready("stage1", "", "")
+            panel.on_content_token("stage1", prompt)
+        self._status_bar.showMessage(
+            "阶段一 Prompt 已复制到剪贴板。请粘贴到 ChatGPT，复制 JSON 后点击“导入阶段一结果”。"
+        )
+        self._refresh_manual_ai_controls()
+
+    def _on_manual_copy_prompt(self) -> None:
+        session = getattr(self, "_manual_two_stage_session", None)
+        prompt = getattr(session, "last_prompt", "") if session is not None else ""
+        if not prompt:
+            QMessageBox.information(self, "手动 AI 模式", "当前没有可复制的 Prompt。")
+            return
+        QApplication.clipboard().setText(prompt)
+        self._status_bar.showMessage("手动 AI：当前 Prompt 已重新复制到剪贴板。")
+
+    def _manual_experience_dicts(self, entries: list[Any]) -> list[dict]:
+        return [e.model_dump() if hasattr(e, "model_dump") else dict(e) for e in entries]
+
+    def _on_manual_import_stage1(self) -> None:
+        import json
+
+        from pa_agent.ai.json_validator import Ok, ValidationError
+        from pa_agent.manual_ai.two_stage import (
+            build_manual_response,
+            format_messages_for_manual_ai,
+            manual_usage,
+        )
+
+        session = getattr(self, "_manual_two_stage_session", None)
+        if session is None or getattr(session, "step", "") not in {"stage1_prompt_copied", "failed"}:
+            QMessageBox.information(self, "手动 AI 模式", "请先点击“提交分析”生成阶段一 Prompt。")
+            return
+
+        raw = QApplication.clipboard().text()
+        if not raw.strip():
+            QMessageBox.warning(self, "手动 AI 模式", "剪贴板为空，请先复制 ChatGPT 返回的阶段一 JSON。")
+            return
+
+        validator = getattr(self._ctx, "validator", None)
+        if validator is None:
+            QMessageBox.warning(self, "手动 AI 模式", "JSON 校验器未就绪。")
+            return
+
+        result = validator.validate(
+            "stage1",
+            raw,
+            kline_frame=session.frame,
+            incremental_new_bar_count=int(session.incremental_new_bar_count or 0),
+            incremental_previous_stage1=(
+                session.previous_record.stage1_diagnosis if session.previous_record is not None else None
+            ),
+        )
+        if isinstance(result, ValidationError):
+            msg = result.message or f"缺少字段: {', '.join(result.missing_fields)}"
+            session.step = "stage1_prompt_copied"
+            session.last_error = msg
+            self._status_bar.showMessage(f"阶段一 JSON 校验失败：{msg}")
+            QMessageBox.warning(self, "阶段一 JSON 校验失败", msg)
+            self._refresh_manual_ai_controls()
+            return
+        assert isinstance(result, Ok)
+        stage1_json = result.obj
+
+        router = getattr(self._ctx, "router", None)
+        exp_reader = getattr(self._ctx, "exp_reader", None)
+        assembler = getattr(self._ctx, "assembler", None)
+        if router is None or exp_reader is None or assembler is None:
+            QMessageBox.warning(self, "手动 AI 模式", "路由器、经验库或 Prompt 组装器未就绪。")
+            return
+
+        strategy_files = router(stage1_json) if callable(router) and not hasattr(router, "route") else router.route(stage1_json)
+        cycle_position = stage1_json.get("cycle_position", "unknown")
+        direction = str(stage1_json.get("direction", "") or "")
+        patterns = stage1_json.get("detected_patterns") or []
+        settings = getattr(self._ctx, "settings", None)
+        prompt_cfg = getattr(settings, "prompt", None) if settings else None
+        max_exp = getattr(prompt_cfg, "experience_max_entries", 3) if prompt_cfg else 3
+        max_chars = getattr(prompt_cfg, "experience_max_chars_per_entry", 400) if prompt_cfg else 400
+        if hasattr(exp_reader, "read_for_stage2"):
+            experience_entries = exp_reader.read_for_stage2(
+                cycle_position,
+                direction=direction,
+                patterns=patterns,
+                max_entries=max_exp,
+                max_chars_per_entry=max_chars,
+            )
+        else:
+            experience_entries = exp_reader.read_top5(cycle_position)[:max_exp]
+
+        session.stage1_clipboard_text = raw
+        session.stage1_json = stage1_json
+        session.strategy_files = list(strategy_files)
+        session.experience_entries = list(experience_entries)
+        session.record = session.record.model_copy(
+            update={
+                "stage1_messages": session.stage1_messages,
+                "stage1_response": build_manual_response(raw, stage1_json),
+                "stage1_diagnosis": stage1_json,
+                "strategy_files_used": session.strategy_files,
+                "experience_loaded": self._manual_experience_dicts(session.experience_entries),
+                "usage_total": manual_usage(),
+            }
+        )
+
+        gate_result = str(stage1_json.get("gate_result", "proceed")).lower()
+        if gate_result in ("wait", "unknown"):
+            from pa_agent.ai.decision_tree import build_stage2_gate_wait_response
+
+            stage2_json = build_stage2_gate_wait_response(stage1_json)
+            self._finish_manual_analysis(session, stage2_json, raw_stage2="", stage2_messages=[])
+            return
+
+        enable_next_bar = bool(getattr(getattr(settings, "general", None), "enable_next_bar_prediction", False))
+        messages_s2 = assembler.build_stage2_continuation(
+            frame=session.frame,
+            stage1_messages=session.stage1_messages,
+            stage1_reply_content=json.dumps(stage1_json, ensure_ascii=False, indent=2),
+            stage1_json=stage1_json,
+            strategy_files=session.strategy_files,
+            experience_entries=session.experience_entries,
+            decision_stance=session.record.meta.decision_stance,
+            previous_record=session.previous_record,
+            enable_next_bar_prediction=enable_next_bar,
+        )
+        prompt = format_messages_for_manual_ai("stage2", messages_s2)
+        session.stage2_messages = messages_s2
+        session.stage2_prompt_markdown = prompt
+        session.last_prompt = prompt
+        session.step = "stage2_prompt_copied"
+        QApplication.clipboard().setText(prompt)
+        panel = getattr(self, "_stream_panel", None)
+        if panel is not None:
+            panel.on_stage_prompt_ready("stage2", "", "")
+            panel.on_content_token("stage2", prompt)
+        self._status_bar.showMessage("阶段一 JSON 校验通过。阶段二 Prompt 已复制到剪贴板。")
+        self._refresh_manual_ai_controls()
+
+    def _on_manual_import_stage2(self) -> None:
+        from pa_agent.ai.json_validator import Ok, ValidationError
+
+        session = getattr(self, "_manual_two_stage_session", None)
+        if session is None or getattr(session, "step", "") not in {"stage2_prompt_copied", "failed"}:
+            QMessageBox.information(self, "手动 AI 模式", "请先导入阶段一 JSON，生成阶段二 Prompt。")
+            return
+        raw = QApplication.clipboard().text()
+        if not raw.strip():
+            QMessageBox.warning(self, "手动 AI 模式", "剪贴板为空，请先复制 ChatGPT 返回的阶段二 JSON。")
+            return
+        validator = getattr(self._ctx, "validator", None)
+        if validator is None:
+            QMessageBox.warning(self, "手动 AI 模式", "JSON 校验器未就绪。")
+            return
+        result = validator.validate(
+            "stage2",
+            raw,
+            kline_frame=session.frame,
+            stage1_json=session.stage1_json,
+            skip_next_bar=not bool(
+                getattr(getattr(getattr(self._ctx, "settings", None), "general", None), "enable_next_bar_prediction", False)
+            ),
+        )
+        if isinstance(result, ValidationError):
+            msg = result.message or f"缺少字段: {', '.join(result.missing_fields)}"
+            session.step = "stage2_prompt_copied"
+            session.last_error = msg
+            self._status_bar.showMessage(f"阶段二 JSON 校验失败：{msg}")
+            QMessageBox.warning(self, "阶段二 JSON 校验失败", msg)
+            self._refresh_manual_ai_controls()
+            return
+        assert isinstance(result, Ok)
+        self._finish_manual_analysis(session, result.obj, raw_stage2=raw, stage2_messages=session.stage2_messages)
+
+    def _finish_manual_analysis(
+        self,
+        session: Any,
+        stage2_json: dict,
+        *,
+        raw_stage2: str,
+        stage2_messages: list[dict],
+    ) -> None:
+        from pa_agent.manual_ai.two_stage import build_manual_response, manual_usage
+
+        record = session.record.model_copy(
+            update={
+                "stage2_messages": stage2_messages,
+                "stage2_response": build_manual_response(raw_stage2, stage2_json) if raw_stage2 else None,
+                "stage2_decision": stage2_json,
+                "exception": None,
+                "usage_total": manual_usage(),
+            }
+        )
+        pending_writer = getattr(self._ctx, "pending_writer", None)
+        if pending_writer is not None:
+            pending_writer.save_full(record)
+        session.stage2_json = stage2_json
+        session.record = record
+        session.step = "completed"
+        self._last_analysis_record = record
+        self._on_record_ready(record)
+        self._on_analysis_finished(stage2_json)
+        self._analysis_in_progress = False
+        self._worker = None
+        self._update_submit_button_state()
+        self._status_bar.showMessage("阶段二 JSON 校验通过。手动 AI 分析已完成并保存。")
+        self._refresh_manual_ai_controls()
 
     def _begin_submit_analysis(self, *, force_incremental: bool) -> None:
         """Shared entry for normal and forced-incremental submit buttons."""
@@ -2922,8 +3387,11 @@ class MainWindow(QMainWindow):
 
         panel = getattr(self, "_stream_panel", None)
         if panel is not None:
-            panel.clear()
-            panel.on_analysis_started()
+            try:
+                panel.clear()
+                panel.on_analysis_started()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to reset AI stream panel before analysis: %s", exc)
         debug = getattr(self, "_debug_widget", None)
         if debug is not None:
             debug.clear()
@@ -2943,11 +3411,19 @@ class MainWindow(QMainWindow):
             pf.set_stage1_files(stage1_prompt_txt_files())
             pf.set_extras(stage1_builtin=True)
 
-        self._worker.stage2_files_ready.connect(
-            self._on_stage2_files_ready,
-            Qt.ConnectionType.UniqueConnection,
-        )
-        self._worker.start()
+        try:
+            self._worker.stage2_files_ready.connect(
+                self._on_stage2_files_ready,
+                Qt.ConnectionType.UniqueConnection,
+            )
+            self._worker.start()
+            logger.info("Analysis worker started after snapshot: %s %s", symbol, timeframe)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("Failed to start analysis worker after snapshot: %s", exc, exc_info=True)
+            self._analysis_in_progress = False
+            self._worker = None
+            self._update_submit_button_state()
+            self._status_bar.showMessage(f"快照完成，但启动分析失败：{exc}")
 
     def _find_incremental_base_record(
         self,
@@ -3437,11 +3913,76 @@ class MainWindow(QMainWindow):
             except Exception:  # noqa: BLE001
                 pass
 
+    def _refresh_decision_memory(self) -> None:
+        """Reload saved decisions for the currently selected symbol/timeframe."""
+        panel = getattr(self, "_decision_memory_panel", None)
+        symbol_combo = getattr(self, "_symbol_combo", None)
+        tf_combo = getattr(self, "_tf_combo", None)
+        if panel is None or symbol_combo is None or tf_combo is None:
+            return
+        symbol = symbol_combo.currentText().strip()
+        timeframe = tf_combo.currentText().strip()
+        if not symbol:
+            panel.set_records("", timeframe, [])
+            return
+        try:
+            from pa_agent.records.analysis_history import list_successful_records
+
+            records = list_successful_records(
+                symbol=symbol,
+                timeframe=timeframe or None,
+                limit=100,
+            )
+            panel.set_records(symbol, timeframe, records)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to refresh decision memory: %s", exc)
+            panel.set_records(symbol, timeframe, [])
+
+    def _restore_decision_memory_record(self, record: Any) -> None:
+        """Restore one saved decision into the existing read-only result views."""
+        stage2 = getattr(record, "stage2_decision", None)
+        if not isinstance(stage2, dict):
+            return
+        stage1 = getattr(record, "stage1_diagnosis", None) or {}
+        from pa_agent.gui.stage2_payload import prepare_stage2_for_ui
+
+        settings = getattr(self._ctx, "settings", None)
+        enable_next_bar = bool(
+            getattr(getattr(settings, "general", None), "enable_next_bar_prediction", False)
+        )
+        inner = prepare_stage2_for_ui(
+            stage2,
+            stage1_json=stage1 if isinstance(stage1, dict) else None,
+            skip_next_bar=not enable_next_bar,
+        )
+        meta = getattr(record, "meta", None)
+        stance = getattr(meta, "decision_stance", None)
+        self._decision_panel.set_decision(
+            inner,
+            diagnosis_summary=stage2.get("diagnosis_summary"),
+            stage1_diagnosis=stage1 if isinstance(stage1, dict) else None,
+            decision_stance=stance,
+            confidence_threshold=self._confidence_threshold(),
+        )
+        self._future_trend_panel.set_prediction(inner)
+        self._bind_decision_tree(
+            stage2,
+            stage1 if isinstance(stage1, dict) else None,
+        )
+        self._last_analysis_record = record
+        self._last_stage1_diagnosis = stage1 if isinstance(stage1, dict) else None
+        self._ai_sidebar.focus_decision()
+        if meta is not None:
+            self._status_bar.showMessage(
+                f"已恢复历史决策：{meta.symbol} {meta.timeframe} · {meta.timestamp_local_iso}"
+            )
+
     def _on_record_ready(self, record: Any) -> None:
         """Push the full AnalysisRecord to the conversation and debug tabs."""
         if not self._ui_is_alive():
             return
         self._last_analysis_record = record
+        self._refresh_decision_memory()
         import json as _json
 
         exc_info = getattr(record, "exception", None)
@@ -3661,6 +4202,10 @@ class MainWindow(QMainWindow):
                     )
                     chat_cancel_token = _CancelToken()
                     panel.set_session(session, chat_cancel_token)
+                    if hasattr(panel, "set_manual_followup_enabled"):
+                        panel.set_manual_followup_enabled(
+                            bool(getattr(getattr(settings, "general", None), "manual_ai_mode", False))
+                        )
                     logger.info("FreeChatSession created for record %s", getattr(record.meta, "timestamp_local_iso", "?"))
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed to create FreeChatSession: %s", exc)
@@ -3848,7 +4393,7 @@ class MainWindow(QMainWindow):
 
     def _on_startup_api_key_check(self) -> None:
         self._refresh_api_key_ui_state()
-        if not self._has_api_key_configured():
+        if not self._has_api_key_configured() and not self._manual_ai_mode_enabled():
             QMessageBox.information(
                 self,
                 "需要配置 API Key",
@@ -3866,12 +4411,13 @@ class MainWindow(QMainWindow):
     def _refresh_api_key_ui_state(self) -> None:
         """Show or hide API Key warning and sync submit button state."""
         configured = self._has_api_key_configured()
+        manual_enabled = self._manual_ai_mode_enabled()
         alert = getattr(self, "_api_key_alert_label", None)
         if alert is not None:
-            alert.setVisible(not configured)
+            alert.setVisible((not configured) and not manual_enabled)
         self._sync_submit_button_state()
         status_bar = getattr(self, "_status_bar", None)
-        if status_bar is None or configured:
+        if status_bar is None or configured or manual_enabled:
             return
         if self._analysis_in_progress:
             return
@@ -3998,7 +4544,7 @@ class MainWindow(QMainWindow):
 
     def _submit_block_reason(self) -> str | None:
         """Human-readable reason when submit is disabled, or None if allowed."""
-        if not self._has_api_key_configured():
+        if not self._has_api_key_configured() and not self._manual_ai_mode_enabled():
             return "未配置 API Key，请点击左上角「AI 模型」填写后才能分析"
         if self._demo_mode:
             return "演示模式中，请退出演示后再提交真实分析"

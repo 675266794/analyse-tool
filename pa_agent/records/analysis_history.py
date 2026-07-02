@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from pa_agent.config.paths import RECORDS_PENDING_DIR
-from pa_agent.data.datetime_ts import format_epoch_for_display, ts_open_to_ms
 from pa_agent.data.base import KlineFrame
+from pa_agent.data.datetime_ts import format_epoch_for_display, ts_open_to_ms
 from pa_agent.records.schema import AnalysisRecord
 
 _TS_EPS_MS = 1.0  # milliseconds tolerance for bar open time matching
@@ -67,6 +67,36 @@ def find_latest_successful_record(
             continue
         return record
     return None
+
+
+def list_successful_records(
+    *,
+    symbol: str,
+    timeframe: str | None = None,
+    directory: Path | None = None,
+    limit: int | None = None,
+) -> list[AnalysisRecord]:
+    """Return successful records for one symbol, newest first.
+
+    ``timeframe=None`` includes every timeframe for the symbol. Unreadable,
+    partial, and failed records are ignored so callers can display the result
+    without repeating record-validity checks.
+    """
+    records: list[AnalysisRecord] = []
+    for path in list_record_paths(directory):
+        record = load_record(path)
+        if record is None or record.meta.symbol != symbol:
+            continue
+        if timeframe is not None and record.meta.timeframe != timeframe:
+            continue
+        if record.exception is not None:
+            continue
+        if not record.stage1_diagnosis or not record.stage2_decision:
+            continue
+        records.append(record)
+        if limit is not None and len(records) >= limit:
+            break
+    return records
 
 
 def compute_incremental_bar_delta(

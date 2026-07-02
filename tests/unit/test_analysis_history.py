@@ -4,6 +4,7 @@ from pa_agent.data.base import IndicatorBundle, KlineBar, KlineFrame
 from pa_agent.records.analysis_history import (
     compute_incremental_bar_delta,
     count_new_bars_since_record,
+    list_successful_records,
 )
 from pa_agent.records.schema import AnalysisRecord, RecordMeta
 
@@ -110,3 +111,61 @@ def test_compute_incremental_delta_two_new_bars():
     assert delta is not None
     assert delta.new_count == 2
     assert delta.new_bar_ts_opens == (3000.0, 2000.0)
+
+
+def test_list_successful_records_is_scoped_by_symbol_and_timeframe(tmp_path):
+    latest = _record_with_latest(3000.0)
+    older = _record_with_latest(2000.0).model_copy(
+        update={
+            "meta": _record_with_latest(2000.0).meta.model_copy(
+                update={"timestamp_local_ms": 2}
+            )
+        }
+    )
+    other_symbol = _record_with_latest(1000.0).model_copy(
+        update={
+            "meta": _record_with_latest(1000.0).meta.model_copy(
+                update={"symbol": "EURUSD"}
+            )
+        }
+    )
+    paths = [
+        ("latest.json", latest, 30),
+        ("older.json", older, 20),
+        ("other.json", other_symbol, 10),
+    ]
+    for name, record, mtime in paths:
+        path = tmp_path / name
+        path.write_text(record.model_dump_json(), encoding="utf-8")
+        path.touch()
+        import os
+
+        os.utime(path, (mtime, mtime))
+
+    records = list_successful_records(
+        symbol="XAUUSD", timeframe="1h", directory=tmp_path
+    )
+
+    assert [record.kline_data[0]["ts_open"] for record in records] == [3000.0, 2000.0]
+
+
+def test_list_successful_records_skips_failed_and_honours_limit(tmp_path):
+    for index in range(3):
+        record = _record_with_latest(float(index))
+        path = tmp_path / f"{index}.json"
+        path.write_text(record.model_dump_json(), encoding="utf-8")
+        import os
+
+        os.utime(path, (index + 1, index + 1))
+    failed = _record_with_latest(99.0).model_copy(
+        update={"exception": {"type": "test"}}
+    )
+    failed_path = tmp_path / "failed.json"
+    failed_path.write_text(failed.model_dump_json(), encoding="utf-8")
+    import os
+
+    os.utime(failed_path, (100, 100))
+
+    records = list_successful_records(symbol="XAUUSD", directory=tmp_path, limit=2)
+
+    assert [record.kline_data[0]["ts_open"] for record in records] == [2.0, 1.0]

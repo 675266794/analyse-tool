@@ -45,6 +45,14 @@ pip install -e ".[dev]"
 pa-agent
 ```
 
+---
+
+## Manual AI Mode（追问聊天）
+
+Manual AI Mode 适用于完成一次正常分析之后的自由追问。开启 `手动 AI 模式` 后，追问不会调用外部 AI API：PA_Agent 会把追问上下文整理成 Markdown Prompt 并复制到剪贴板。你把它粘贴到 ChatGPT，复制 ChatGPT 的自然语言回答，再点击 `导入追问回答`，程序会显示回答并保存到现有 `.followups.jsonl` 追问记录。
+
+注意：该模式只改变分析完成后的追问聊天；正常两阶段市场诊断和交易决策仍使用原有 API 工作流。追问回答不需要 Stage 1 / Stage 2 JSON，也不会进行 JSON 校验。
+
 ### 首次运行
 
 1. 程序启动后自动创建 `config/settings.json`（默认配置）

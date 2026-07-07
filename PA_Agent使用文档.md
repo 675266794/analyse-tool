@@ -145,6 +145,25 @@ Manual AI Mode 适用于完成一次正常分析之后的自由追问。开启 `
 - 默认 1 秒刷新间隔（可在设置中调整）
 - 数据源未连接时，状态栏会提示
 
+### 本地 K 线历史缓存
+
+数据源每次可能只能返回有限的近期 K 线。PA_Agent 会继续正常抓取最新行情，同时把已收盘 K 线保存到本地 SQLite，并将旧缓存与本次抓取结果按时间戳去重合并。
+
+- 图表、API 分析和手动 AI 分析使用同一个合并后的行情源
+- AI 仍只接收「设置 → 通用设置」中配置的最新 K 线数量，不会把整个数据库发送给模型
+- 不同品种、交易所、数据来源和周期分别保存，重叠抓取不会产生重复 K 线
+- `决策记忆` 页显示缓存根数、日期范围和可能缺口；缺口只提示，不阻止分析
+- 当前版本缓存所有成功抓取的品种；收藏用于把重要品种固定在列表中
+- 取消收藏不会删除 K 线缓存、分析记录或追问记录
+
+运行数据保存在 `data/decision_memory/market_cache.sqlite`，不会提交到 Git。旧分析记录可通过以下命令回填：
+
+```powershell
+python -m pa_agent.tools.rebuild_market_cache
+```
+
+详见 [`docs/Market_History_Cache.md`](docs/Market_History_Cache.md) 和 [`docs/Decision_Memory.md`](docs/Decision_Memory.md)。
+
 ---
 
 ## 4. 提交分析（核心功能）

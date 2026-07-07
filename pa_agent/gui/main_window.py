@@ -283,6 +283,12 @@ class MainWindow(QMainWindow):
         self._decision_memory_panel.refresh_requested.connect(
             self._refresh_decision_memory
         )
+        self._decision_memory_panel.favorite_toggled.connect(
+            self._on_decision_memory_favorite_toggled
+        )
+        self._decision_memory_panel.favorite_activated.connect(
+            self._on_decision_memory_favorite_activated
+        )
 
         # Auto demo: when flow playback ends, return to stream tab.
         try:
@@ -1535,10 +1541,78 @@ class MainWindow(QMainWindow):
             return len(bars) >= bar_count + 1
         return True
 
-    def _sync_buffer_from_snapshot_bars(self, bars: Any) -> None:
-        """Align cached newest-first bars with the snapshot used for analysis (no KlineBuffer)."""
-        if bars:
-            self._last_frame_ready_bars = list(bars)
+    def _market_cache_scope(self) -> tuple[str, str]:
+        """Return the stable exchange/data-source identity for the active feed."""
+        data_source = getattr(self._ctx, "data_source", None)
+        kind = self._current_data_source_kind()
+        exchange = ""
+        if kind == "tradingview":
+            value = getattr(data_source, "exchange", "")
+            try:
+                exchange = value() if callable(value) else value
+            except Exception:  # noqa: BLE001
+                exchange = ""
+            exchange = str(exchange or self._tv_exchange_text() or "")
+        return exchange, kind
+
+    def _merge_market_history_bars(
+        self,
+        bars: Any,
+        *,
+        symbol: str | None = None,
+        timeframe: str | None = None,
+    ) -> list[Any]:
+        """Persist fetched closed bars and return cache-extended newest-first history."""
+        fetched = list(bars or [])
+        cache = getattr(self._ctx, "market_history_cache", None)
+        if not fetched or cache is None:
+            return fetched
+        symbol = (symbol or self._symbol_combo.currentText()).strip()
+        timeframe = (timeframe or self._tf_combo.currentText()).strip()
+        if not symbol or not timeframe:
+            return fetched
+        try:
+            from pa_agent.data.bar_close_wait import has_forming_bar_at_head
+            from pa_agent.data.market_history_cache import merge_fetched_bars_newest_first
+            from pa_agent.data.snapshot import INDICATOR_WARMUP_BARS
+
+            exchange, data_source = self._market_cache_scope()
+            forming = has_forming_bar_at_head(
+                fetched,
+                timeframe,
+                symbol=symbol,
+                now_ms=self._reference_now_ms(),
+            )
+            return merge_fetched_bars_newest_first(
+                cache,
+                symbol=symbol,
+                exchange=exchange,
+                data_source=data_source,
+                timeframe=timeframe,
+                fetched_bars=fetched,
+                has_forming_head=forming,
+                limit=self._analysis_bar_count() + INDICATOR_WARMUP_BARS + 5,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Market history cache merge failed; using fetched bars: %s", exc)
+            return fetched
+
+    def _sync_buffer_from_snapshot_bars(
+        self,
+        bars: Any,
+        *,
+        symbol: str | None = None,
+        timeframe: str | None = None,
+    ) -> list[Any]:
+        """Merge fetched bars into persistent history and update the shared buffer."""
+        merged = self._merge_market_history_bars(
+            bars,
+            symbol=symbol,
+            timeframe=timeframe,
+        )
+        if merged:
+            self._last_frame_ready_bars = merged
+        return merged
 
     def _bars_for_analysis_submit(self, bar_count: int) -> list[Any] | None:
         """Newest-first bars from the latest RefreshLoop tick (same source as the chart)."""
@@ -1663,7 +1737,7 @@ class MainWindow(QMainWindow):
         Chart updates on the UI thread only render; network I/O stays on RefreshLoop.
         """
         if bars:
-            self._last_frame_ready_bars = list(bars)
+            bars = self._sync_buffer_from_snapshot_bars(bars)
             from pa_agent.data.bar_close_wait import current_forming_ts
 
             ts = current_forming_ts(
@@ -2824,7 +2898,11 @@ class MainWindow(QMainWindow):
         from pa_agent.manual_ai.two_stage import ManualTwoStageSession, format_messages_for_manual_ai
         from pa_agent.orchestrator.two_stage import _build_empty_record
 
-        self._sync_buffer_from_snapshot_bars(snapshot_bars)
+        snapshot_bars = self._sync_buffer_from_snapshot_bars(
+            snapshot_bars,
+            symbol=symbol,
+            timeframe=timeframe,
+        )
         frame = self._take_snapshot(symbol, timeframe, bar_count, bars_raw=snapshot_bars)
         if frame is None:
             self._status_bar.showMessage("数据不足，请等待图表刷新后再提交")
@@ -3246,7 +3324,11 @@ class MainWindow(QMainWindow):
         force_incremental: bool = False,
     ) -> None:
         """Continue analysis once K-line bars are available (caller thread = UI)."""
-        self._sync_buffer_from_snapshot_bars(snapshot_bars)
+        snapshot_bars = self._sync_buffer_from_snapshot_bars(
+            snapshot_bars,
+            symbol=symbol,
+            timeframe=timeframe,
+        )
         frame = self._take_snapshot(
             symbol, timeframe, bar_count, bars_raw=snapshot_bars
         )
@@ -3923,7 +4005,14 @@ class MainWindow(QMainWindow):
         symbol = symbol_combo.currentText().strip()
         timeframe = tf_combo.currentText().strip()
         if not symbol:
-            panel.set_records("", timeframe, [])
+            panel.set_memory(
+                "",
+                timeframe,
+                [],
+                is_favorite=False,
+                cache_stats=[],
+                favorite_stats={},
+            )
             return
         try:
             from pa_agent.records.analysis_history import list_successful_records
@@ -3933,10 +4022,45 @@ class MainWindow(QMainWindow):
                 timeframe=timeframe or None,
                 limit=100,
             )
-            panel.set_records(symbol, timeframe, records)
+            cache = getattr(self._ctx, "market_history_cache", None)
+            cache_stats = cache.stats_for_symbol(symbol) if cache is not None else []
+            favorites = cache.list_favorites() if cache is not None else []
+            favorite_stats = {
+                favorite: cache.stats_for_symbol(favorite)
+                for favorite in favorites
+            } if cache is not None else {}
+            panel.set_memory(
+                symbol,
+                timeframe,
+                records,
+                is_favorite=cache.is_favorite(symbol) if cache is not None else False,
+                cache_stats=cache_stats,
+                favorite_stats=favorite_stats,
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to refresh decision memory: %s", exc)
             panel.set_records(symbol, timeframe, [])
+
+    def _on_decision_memory_favorite_toggled(self, symbol: str, active: bool) -> None:
+        cache = getattr(self._ctx, "market_history_cache", None)
+        if cache is None:
+            return
+        try:
+            cache.set_favorite(symbol, active)
+            action = "已收藏" if active else "已取消收藏（缓存与记录保留）"
+            self._status_bar.showMessage(f"{symbol} {action}")
+            self._refresh_decision_memory()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to update favorite symbol: %s", exc)
+            self._status_bar.showMessage(f"收藏状态保存失败：{exc}")
+
+    def _on_decision_memory_favorite_activated(self, symbol: str) -> None:
+        if not symbol:
+            return
+        if self._symbol_combo.currentText().strip().upper() == symbol.upper():
+            self._refresh_decision_memory()
+            return
+        self._symbol_combo.setCurrentText(symbol)
 
     def _restore_decision_memory_record(self, record: Any) -> None:
         """Restore one saved decision into the existing read-only result views."""

@@ -13,6 +13,8 @@
 - 📈 **多数据源**：MT5（Windows）、TradingView（全平台）、yfinance（期货/加密货币）、AkShare（A 股）
 - 🧠 **两阶段 AI 分析**：市场诊断 → 策略路由 → 交易决策（限价/突破/市价或不下单）
 - 🔄 **增量分析与持续跟踪**：新增 K 线时复用上次结论；开启 `keep_analysis` 后新 K 线收盘自动触发新一轮分析
+- 💾 **本地 K 线记忆**：持续保存已收盘 K 线，把旧缓存与每次最新抓取合并，为后续分析积累更长历史
+- ⭐ **收藏与决策记忆**：按品种查看缓存范围、各周期条数和历史决策；取消收藏不会删除数据
 - 🌳 **决策树可视化**：赛博科幻风格可交互流程图，自动播放闸门→策略路径动画
 - 🔮 **未来走势预期**：AI 预测下一根 K 线方向和下一个市场周期位置
 - 💬 **分析后自由追问**：完整对话会话管理器，实时推理流 + Token 进度条，对话历史持久化
@@ -56,6 +58,8 @@ python -m pa_agent.main
 ## 详细说明
 
 完整操作界面说明见 [`PA_Agent使用文档.md`](PA_Agent使用文档.md)，配置字段说明见 [`config/README.md`](config/README.md)。
+
+K 线缓存原理与旧记录回填见 [`docs/Market_History_Cache.md`](docs/Market_History_Cache.md)，收藏和决策记录见 [`docs/Decision_Memory.md`](docs/Decision_Memory.md)。
 
 ---
 

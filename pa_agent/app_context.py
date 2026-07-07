@@ -16,6 +16,7 @@ class AppContext:
 
     # Data layer
     data_source: Any = None       # DataSource implementation
+    market_history_cache: Any = None  # MarketHistoryCache
 
     # AI / orchestration layer
     client: Any = None            # DeepSeekClient
@@ -47,6 +48,8 @@ class AppContext:
         from pa_agent.ai.session_ledger import SessionTokenLedger
         from pa_agent.records.pending_writer import PendingWriter
         from pa_agent.records.experience_reader import ExperienceReader
+        from pa_agent.data.market_history_cache import MarketHistoryCache
+        from pa_agent.config.paths import MARKET_CACHE_DB_PATH
 
         # ── Settings ──────────────────────────────────────────────────────────
         settings = load_settings(SETTINGS_JSON_PATH)
@@ -72,6 +75,7 @@ class AppContext:
             getattr(settings.general, "last_data_source", "mt5")
         )
         data_source = create_data_source(ds_kind)
+        market_history_cache = MarketHistoryCache(MARKET_CACHE_DB_PATH)
 
         # Subscribe to the last-used symbol/timeframe from settings
         try:
@@ -129,6 +133,7 @@ class AppContext:
             logger=app_logger,
             event_bus=event_bus,
             data_source=data_source,
+            market_history_cache=market_history_cache,
             client=client,
             assembler=assembler,
             router=router,

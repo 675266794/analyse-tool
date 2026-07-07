@@ -21,8 +21,10 @@ RECORDS_PENDING_DIR: Path = PROJECT_ROOT / "records" / "pending"
 EXPERIENCE_DIR: Path = PROJECT_ROOT / "experience"
 CONFIG_DIR: Path = PROJECT_ROOT / "config"
 LOGS_DIR: Path = PROJECT_ROOT / "logs"
+DECISION_MEMORY_DIR: Path = PROJECT_ROOT / "data" / "decision_memory"
 
 # ── Individual file paths ─────────────────────────────────────────────────────
 FEISHU_JSON_LEGACY_PATH: Path = CONFIG_DIR / "feishu.json"
 SETTINGS_JSON_PATH: Path = CONFIG_DIR / "settings.json"
 LOG_FILE_PATH: Path = LOGS_DIR / "pa_agent.log"
+MARKET_CACHE_DB_PATH: Path = DECISION_MEMORY_DIR / "market_cache.sqlite"

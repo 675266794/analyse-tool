@@ -228,6 +228,7 @@ class MainWindow(QMainWindow):
         self._keep_analysis_last_closed_ts: int | None = None  # tracks last closed bar for keep-analysis
         self._keep_analysis_submit_closed_ts: int | None = None  # closed bar ts at analysis submit time
         self._free_chat_session: Any = None
+        self._followup_context_source: str = ""
         self._last_stage1_diagnosis: dict | None = None
         self._last_analysis_record: Any = None
         self._last_analysis_frame: Any = None  # KlineFrame of the most recent analysis
@@ -280,6 +281,9 @@ class MainWindow(QMainWindow):
         self._decision_memory_panel.record_activated.connect(
             self._restore_decision_memory_record
         )
+        self._decision_memory_panel.continue_followup_requested.connect(
+            self._continue_followup_from_memory_record
+        )
         self._decision_memory_panel.refresh_requested.connect(
             self._refresh_decision_memory
         )
@@ -314,6 +318,7 @@ class MainWindow(QMainWindow):
         self._status_bar.showMessage("就绪")
         try:
             self._stream_panel.status_message.connect(self._status_bar.showMessage)
+            self._stream_panel.clear_context_requested.connect(self._clear_followup_context)
         except Exception:  # noqa: BLE001
             pass
         self._refresh_manual_ai_controls()
@@ -1915,9 +1920,18 @@ class MainWindow(QMainWindow):
                 self._chart_widget.reset()
                 self._chart_widget.request_fit_on_next_render()
 
-            # ── Step 5: Destroy FreeChatSession, disable Tab2 input ───────────
-            self._free_chat_session = None
-            self._disable_chat_input()
+            # ── Step 5: Preserve historical follow-up context across symbol switches.
+            if self._followup_context_source == "historical":
+                self._status_bar.showMessage(
+                    "当前正在追问历史记录；切换股票不会改变追问上下文。"
+                )
+            else:
+                self._free_chat_session = None
+                self._followup_context_source = ""
+                self._disable_chat_input()
+                panel = getattr(self, "_stream_panel", None)
+                if panel is not None and hasattr(panel, "clear_followup_context"):
+                    panel.clear_followup_context()
 
             # ── Step 6: Reset ledger (always reset on symbol/tf switch) ───────
             ledger = getattr(self._ctx, "ledger", None)
@@ -4015,9 +4029,9 @@ class MainWindow(QMainWindow):
             )
             return
         try:
-            from pa_agent.records.analysis_history import list_successful_records
+            from pa_agent.records.analysis_history import list_successful_record_entries
 
-            records = list_successful_records(
+            records = list_successful_record_entries(
                 symbol=symbol,
                 timeframe=timeframe or None,
                 limit=100,
@@ -4061,6 +4075,106 @@ class MainWindow(QMainWindow):
             self._refresh_decision_memory()
             return
         self._symbol_combo.setCurrentText(symbol)
+
+    def _clear_followup_context(self) -> None:
+        """Clear the current follow-up binding without deleting any saved data."""
+        self._free_chat_session = None
+        self._followup_context_source = ""
+        panel = getattr(self, "_stream_panel", None)
+        if panel is not None:
+            panel.set_input_enabled(False)
+            if hasattr(panel, "clear_followup_context"):
+                panel.clear_followup_context()
+        self._status_bar.showMessage("已清除追问上下文")
+
+    def _continue_followup_from_memory_record(self, entry: Any) -> None:
+        """Bind the follow-up chat to one selected historical record."""
+        try:
+            from pa_agent.records.followup_context import (
+                context_from_record,
+                load_historical_followup_context,
+            )
+
+            record_path = getattr(entry, "path", None)
+            if record_path is not None:
+                context = load_historical_followup_context(record_path)
+            else:
+                record = getattr(entry, "record", entry)
+                context = context_from_record(record, source="historical")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to load historical follow-up context: %s", exc)
+            self._status_bar.showMessage(f"历史记录无法加载为追问上下文：{exc}")
+            QMessageBox.warning(self, "历史追问", f"无法加载这条历史记录：{exc}")
+            return
+
+        self._restore_decision_memory_record(context.record)
+        if self._activate_followup_context(context):
+            self._status_bar.showMessage(
+                f"已将历史记录设为追问上下文：{context.symbol} {context.timeframe}"
+            )
+            for warning in context.warnings:
+                logger.warning("Historical follow-up context warning: %s", warning)
+
+    def _activate_followup_context(self, context: Any) -> bool:
+        """Create a FreeChatSession for a live or historical context."""
+        panel = getattr(self, "_stream_panel", None)
+        if panel is None:
+            return False
+        try:
+            from pa_agent.orchestrator.free_chat import FreeChatSession
+            from pa_agent.util.threading import CancelToken as _CancelToken
+
+            client = getattr(self._ctx, "client", None)
+            assembler = getattr(self._ctx, "assembler", None)
+            pending_writer = getattr(self._ctx, "pending_writer", None)
+            ledger = getattr(self._ctx, "ledger", None)
+            settings = getattr(self._ctx, "settings", None)
+
+            if any(x is None for x in [client, assembler, pending_writer, ledger]):
+                self._status_bar.showMessage("追问会话不可用：AI 客户端或记录写入器未初始化")
+                return False
+
+            kline_snapshot_fn = (
+                self._make_kline_snapshot_fn()
+                if getattr(context, "source", "") == "live"
+                else None
+            )
+            session = FreeChatSession(
+                base_record=context.record,
+                client=client,
+                assembler=assembler,
+                pending_writer=pending_writer,
+                ledger=ledger,
+                settings=settings,
+                kline_snapshot_fn=kline_snapshot_fn,
+                record_path=context.record_path,
+                followups_path=context.followups_path,
+                initial_followups=context.followup_history,
+                context_source=context.source,
+            )
+            self._free_chat_session = session
+            self._followup_context_source = context.source
+            if context.source == "historical":
+                panel.clear_stream_output()
+            panel.set_session(session, _CancelToken())
+            if hasattr(panel, "set_manual_followup_enabled"):
+                panel.set_manual_followup_enabled(
+                    bool(getattr(getattr(settings, "general", None), "manual_ai_mode", False))
+                )
+            if hasattr(panel, "set_followup_context"):
+                panel.set_followup_context(
+                    label=context.context_label,
+                    save_target=context.save_target_label,
+                    source=context.source,
+                    history=session.history_full,
+                )
+            else:
+                panel.set_input_enabled(True)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to activate follow-up context: %s", exc)
+            self._status_bar.showMessage(f"创建追问会话失败：{exc}")
+            return False
 
     def _restore_decision_memory_record(self, record: Any) -> None:
         """Restore one saved decision into the existing read-only result views."""
@@ -4302,35 +4416,14 @@ class MainWindow(QMainWindow):
 
             # ── Create FreeChatSession and wire to stream panel ───────────────
             try:
-                from pa_agent.orchestrator.free_chat import FreeChatSession
-                from pa_agent.util.threading import CancelToken as _CancelToken
+                from pa_agent.records.followup_context import context_from_record
 
-                client = getattr(self._ctx, "client", None)
-                assembler = getattr(self._ctx, "assembler", None)
-                pending_writer = getattr(self._ctx, "pending_writer", None)
-                ledger = getattr(self._ctx, "ledger", None)
-                settings = getattr(self._ctx, "settings", None)
-
-                if all(x is not None for x in [client, assembler, pending_writer, ledger]):
-                    # Build a snapshot function that returns the latest closed K-line data
-                    kline_snapshot_fn = self._make_kline_snapshot_fn()
-
-                    session = FreeChatSession(
-                        base_record=record,
-                        client=client,
-                        assembler=assembler,
-                        pending_writer=pending_writer,
-                        ledger=ledger,
-                        settings=settings,
-                        kline_snapshot_fn=kline_snapshot_fn,
+                context = context_from_record(record, source="live")
+                if self._activate_followup_context(context):
+                    logger.info(
+                        "FreeChatSession created for record %s",
+                        getattr(record.meta, "timestamp_local_iso", "?"),
                     )
-                    chat_cancel_token = _CancelToken()
-                    panel.set_session(session, chat_cancel_token)
-                    if hasattr(panel, "set_manual_followup_enabled"):
-                        panel.set_manual_followup_enabled(
-                            bool(getattr(getattr(settings, "general", None), "manual_ai_mode", False))
-                        )
-                    logger.info("FreeChatSession created for record %s", getattr(record.meta, "timestamp_local_iso", "?"))
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed to create FreeChatSession: %s", exc)
 

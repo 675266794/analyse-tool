@@ -71,6 +71,10 @@ K 线缓存原理与旧记录回填见 [`docs/Market_History_Cache.md`](docs/Mar
 
 Manual AI Mode lets PA_Agent generate follow-up chat prompts without calling an external AI API. After a normal analysis is complete, enable `手动 AI 模式`, type a follow-up question, and PA_Agent copies a Markdown prompt to the clipboard. Paste it into ChatGPT, copy ChatGPT's answer, then click `导入追问回答`; the app displays the answer and saves it to the existing follow-up record.
 
+## Historical Record Follow-up
+
+Historical analysis records can be reopened as follow-up contexts from Decision Memory. Select an old record, click `继续追问这次分析`, and PA_Agent restores the saved K-line snapshot, Stage 1 diagnosis, Stage 2 decision, strategy files, experience entries, and existing `.followups.jsonl` history. API mode can continue the chat directly; Manual AI Mode copies a historical follow-up prompt to the clipboard and imports the natural-language answer back into the same record sidecar.
+
 ---
 
 ## 打赏与支持

@@ -1,4 +1,5 @@
 """Helpers for locating prior analysis records for incremental runs."""
+
 from __future__ import annotations
 
 import json
@@ -8,6 +9,7 @@ from pathlib import Path
 from pa_agent.config.paths import RECORDS_PENDING_DIR
 from pa_agent.data.base import KlineFrame
 from pa_agent.data.datetime_ts import format_epoch_for_display, ts_open_to_ms
+from pa_agent.records.followup_context import AnalysisRecordEntry, followup_count_for_record_path
 from pa_agent.records.schema import AnalysisRecord
 
 _TS_EPS_MS = 1.0  # milliseconds tolerance for bar open time matching
@@ -82,7 +84,26 @@ def list_successful_records(
     partial, and failed records are ignored so callers can display the result
     without repeating record-validity checks.
     """
-    records: list[AnalysisRecord] = []
+    return [
+        entry.record
+        for entry in list_successful_record_entries(
+            symbol=symbol,
+            timeframe=timeframe,
+            directory=directory,
+            limit=limit,
+        )
+    ]
+
+
+def list_successful_record_entries(
+    *,
+    symbol: str,
+    timeframe: str | None = None,
+    directory: Path | None = None,
+    limit: int | None = None,
+) -> list[AnalysisRecordEntry]:
+    """Return successful records with their file paths and follow-up counts."""
+    entries: list[AnalysisRecordEntry] = []
     for path in list_record_paths(directory):
         record = load_record(path)
         if record is None or record.meta.symbol != symbol:
@@ -93,10 +114,16 @@ def list_successful_records(
             continue
         if not record.stage1_diagnosis or not record.stage2_decision:
             continue
-        records.append(record)
-        if limit is not None and len(records) >= limit:
+        entries.append(
+            AnalysisRecordEntry(
+                path=path,
+                record=record,
+                followup_count=followup_count_for_record_path(path),
+            )
+        )
+        if limit is not None and len(entries) >= limit:
             break
-    return records
+    return entries
 
 
 def compute_incremental_bar_delta(

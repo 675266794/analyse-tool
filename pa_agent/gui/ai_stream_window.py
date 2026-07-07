@@ -1,11 +1,12 @@
 """Live AI stream panel: reasoning stream, or content stream when API has no reasoning."""
+
 from __future__ import annotations
 
 import logging
 import time
 from typing import TYPE_CHECKING, Optional
 
-from PyQt6.QtCore import QThread, pyqtSignal, QObject
+from PyQt6.QtCore import QObject, QThread, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QTextCharFormat, QTextCursor
 from PyQt6.QtWidgets import (
     QApplication,
@@ -71,6 +72,7 @@ class AIStreamPanel(QWidget):
     """Live stream viewer: reasoning when present, else streamed answer text."""
 
     status_message = pyqtSignal(str)
+    clear_context_requested = pyqtSignal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -82,6 +84,7 @@ class AIStreamPanel(QWidget):
         self._settings: Optional["Settings"] = None
         self._manual_followup_enabled = False
         self._manual_followup_prompt: str | None = None
+        self._followup_context_source = ""
 
         self._stage: str = ""
         self._reasoning_chars = 0
@@ -109,6 +112,22 @@ class AIStreamPanel(QWidget):
         self._mode_label = QLabel("")
         self._mode_label.setObjectName("mutedLabel")
         layout.addWidget(self._mode_label)
+
+        self._context_label = QLabel("当前上下文：无。请先完成一次分析或打开一条历史记录。")
+        self._context_label.setObjectName("mutedLabel")
+        self._context_label.setWordWrap(True)
+        layout.addWidget(self._context_label)
+
+        context_row = QHBoxLayout()
+        self._save_target_label = QLabel("追问保存目标：无")
+        self._save_target_label.setObjectName("mutedLabel")
+        self._save_target_label.setWordWrap(True)
+        context_row.addWidget(self._save_target_label, 1)
+        self._clear_context_btn = QPushButton("清除追问上下文")
+        self._clear_context_btn.setToolTip("取消当前追问绑定，不删除记录或追问历史")
+        self._clear_context_btn.clicked.connect(self.clear_context_requested.emit)
+        context_row.addWidget(self._clear_context_btn)
+        layout.addLayout(context_row)
 
         rl = QLabel("🧠 思考过程 / 撰写回答")
         rl.setStyleSheet("color: #a371f7; font-weight: bold;")
@@ -170,12 +189,7 @@ class AIStreamPanel(QWidget):
 
     def _build_input_area(self) -> QWidget:
         box = QWidget()
-        box.setStyleSheet(
-            "QWidget {"
-            " background: #161b22;"
-            " border-top: 1px solid #30363d;"
-            "}"
-        )
+        box.setStyleSheet("QWidget {" " background: #161b22;" " border-top: 1px solid #30363d;" "}")
         row = QHBoxLayout(box)
         row.setContentsMargins(12, 10, 12, 10)
         row.setSpacing(8)
@@ -296,9 +310,7 @@ class AIStreamPanel(QWidget):
             )
         elif "minimax.io" in base or "minimax.com" in base:
             thinking = "adaptive" if p.thinking else "disabled"
-            self._mode_label.setText(
-                f"MiniMax: thinking={thinking} · {p.model}"
-            )
+            self._mode_label.setText(f"MiniMax: thinking={thinking} · {p.model}")
         elif "kkone.vip" in base:
             thinking = "开" if p.thinking else "关"
             self._mode_label.setText(
@@ -319,9 +331,7 @@ class AIStreamPanel(QWidget):
                 f"{p.reasoning_effort if p.thinking else '—'} · {p.model}"
             )
         else:
-            self._mode_label.setText(
-                f"API: {p.model} · 思考={('开' if p.thinking else '关')}"
-            )
+            self._mode_label.setText(f"API: {p.model} · 思考={('开' if p.thinking else '关')}")
 
     def _update_stats(self) -> None:
         labels = {"stage1": "阶段一", "stage2": "阶段二", "chat": "追问"}
@@ -427,7 +437,9 @@ class AIStreamPanel(QWidget):
         self._reasoning_edit.moveCursor(QTextCursor.MoveOperation.End)
         self._update_stats()
         if stage == self._stage:
-            title = self._stage_title(self._stage) if self._stage in ("stage1", "stage2") else "追问"
+            title = (
+                self._stage_title(self._stage) if self._stage in ("stage1", "stage2") else "追问"
+            )
             self._phase_label.setText(f"▶ {title} — {self._stream_phase_suffix()}")
 
     def _append_reasoning(self, chunk: str) -> None:
@@ -514,7 +526,9 @@ class AIStreamPanel(QWidget):
         self._content_headers_written.clear()
         self._finalized_stages.clear()
         if self._stage:
-            title = self._stage_title(self._stage) if self._stage in ("stage1", "stage2") else "追问"
+            title = (
+                self._stage_title(self._stage) if self._stage in ("stage1", "stage2") else "追问"
+            )
             self._phase_label.setText(f"▶ {title} — {self._stream_phase_suffix()}")
         else:
             self._phase_label.setText("等待分析…")
@@ -525,6 +539,7 @@ class AIStreamPanel(QWidget):
         self._session = None
         self._cancel_token = None
         self._manual_followup_prompt = None
+        self.clear_followup_context()
         self.clear()
 
     def on_record_saved(self) -> None:
@@ -543,6 +558,49 @@ class AIStreamPanel(QWidget):
         self._session = session
         self._cancel_token = cancel_token
         self._refresh_manual_followup_controls()
+
+    def set_followup_context(
+        self,
+        *,
+        label: str,
+        save_target: str,
+        source: str,
+        history: list[dict] | None = None,
+    ) -> None:
+        self._followup_context_source = source
+        self._context_label.setText(label)
+        self._save_target_label.setText(save_target)
+        self.set_input_enabled(True)
+        self._render_followup_history(history or [])
+
+    def clear_followup_context(self) -> None:
+        self._followup_context_source = ""
+        self._session = None
+        self._cancel_token = None
+        self._manual_followup_prompt = None
+        if getattr(self, "_context_label", None) is not None:
+            self._context_label.setText("当前上下文：无。请先完成一次分析或打开一条历史记录。")
+        if getattr(self, "_save_target_label", None) is not None:
+            self._save_target_label.setText("追问保存目标：无")
+        self._refresh_manual_followup_controls()
+
+    def _render_followup_history(self, history: list[dict]) -> None:
+        if not history:
+            return
+        self._append_stream_text_for_stage(
+            "chat",
+            "\n[已加载历史追问]\n",
+            kind="content",
+        )
+        for message in history:
+            role = message.get("role")
+            content = str(message.get("content") or "")
+            if not content:
+                continue
+            if role == "user":
+                self._append_user_message(content)
+            else:
+                self._append_stream_text_for_stage("chat", content + "\n", kind="content")
 
     def update_token_display(self, data: dict) -> None:
         context_used = data.get("context_used", 0)

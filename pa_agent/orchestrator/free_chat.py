@@ -5,10 +5,12 @@ AnalysisRecord and sends follow-up messages to the DeepSeek API.
 
 Design reference: design.md §B.17
 """
+
 from __future__ import annotations
 
-import logging
 import json
+import logging
+from pathlib import Path
 from typing import TYPE_CHECKING, Callable, Optional
 
 if TYPE_CHECKING:
@@ -24,6 +26,11 @@ from pa_agent.manual_ai.followup import (
     format_followup_messages_for_manual_ai,
     import_followup_answer_text,
 )
+from pa_agent.records.followup_context import (
+    derive_record_id,
+    followup_turns_to_chat_history,
+    followups_path_for_record_path,
+)
 from pa_agent.records.schema import AnalysisRecord, FollowupTurn
 from pa_agent.util.threading import CancelToken
 from pa_agent.util.timefmt import now_local_ms
@@ -36,14 +43,7 @@ def _derive_record_id(record: AnalysisRecord) -> str:
 
     Uses the same logic as ``_build_basename`` in pending_writer.py.
     """
-    from datetime import datetime, timezone
-
-    ms = record.meta.timestamp_local_ms
-    dt = datetime.fromtimestamp(ms / 1000, tz=timezone.utc).astimezone()
-    ts_str = dt.strftime("%Y-%m-%d_%H-%m-%S")
-    symbol = record.meta.symbol
-    timeframe = record.meta.timeframe
-    return f"{ts_str}_{symbol}_{timeframe}"
+    return derive_record_id(record)
 
 
 def _strip_reasoning(message: dict) -> dict:
@@ -89,6 +89,10 @@ class FreeChatSession:
         ledger: "SessionTokenLedger",
         settings: Optional["Settings"] = None,
         kline_snapshot_fn: Optional[Callable[[], str]] = None,
+        record_path: str | Path | None = None,
+        followups_path: str | Path | None = None,
+        initial_followups: list[FollowupTurn] | None = None,
+        context_source: str = "live",
     ) -> None:
         self._base_record = base_record
         self._client = client
@@ -97,18 +101,30 @@ class FreeChatSession:
         self._ledger = ledger
         self._settings = settings
         self._kline_snapshot_fn = kline_snapshot_fn
+        self._record_path = Path(record_path) if record_path is not None else None
+        if followups_path is not None:
+            self._followups_path = Path(followups_path)
+        elif self._record_path is not None:
+            self._followups_path = followups_path_for_record_path(self._record_path)
+        else:
+            self._followups_path = None
+        self._context_source = context_source
 
         # Turn counter — incremented before each send so the first turn is 1.
-        self._turn: int = 0
+        self._turn: int = max((turn.turn for turn in (initial_followups or [])), default=0)
 
         # Full history including reasoning_content (for UI display and
         # persistence).  Each entry is a plain dict with at least
         # ``role`` and ``content``; assistant entries also carry
         # ``reasoning_content``.
-        self._history_full: list[dict] = []
+        self._history_full: list[dict] = followup_turns_to_chat_history(initial_followups or [])
 
         # Derived record ID used as the JSONL sidecar basename.
-        self._record_id: str = _derive_record_id(base_record)
+        self._record_id: str = (
+            self._record_path.stem
+            if self._record_path is not None
+            else _derive_record_id(base_record)
+        )
         self._manual_pending: ManualFollowupSession | None = None
 
         # ── Pre-build stable prefix (cached for all turns in this session) ────
@@ -151,18 +167,26 @@ class FreeChatSession:
             {
                 "role": "system",
                 "content": (
-                    "你是 PA Agent 的【追问助手】（post-analysis advisor），不是在执行新的完整两阶段分析。\n"
-                    "你的目标是：优先、直接回答用户当前问题；必要时引用价格行为/关键价位/风险控制。\n"
+                    "你是 PA Agent 的【追问助手】（post-analysis advisor），"
+                    "不是在执行新的完整两阶段分析。\n"
+                    "你的目标是：优先、直接回答用户当前问题；"
+                    "必要时引用价格行为/关键价位/风险控制。\n"
                     "\n"
                     "严格规则：\n"
-                    "1) 默认用自然语言回答；除非用户明确要求 JSON/决策树，否则不要输出二元决策树 JSON。\n"
+                    "1) 默认用自然语言回答；除非用户明确要求 JSON/决策树，"
+                    "否则不要输出二元决策树 JSON。\n"
                     "2) 如果用户问的是【已有仓位管理】（止损/止盈/减仓/持有/加仓）：\n"
                     "   - 只围绕持仓管理回答，不要重新跑完整下单决策。\n"
-                    "   - 先给结论（可以/不建议/条件允许），再给依据（结构/关键位/信号），再给风险控制（最大亏损、触发条件）。\n"
-                    "3) 如果用户问题信息不足，最多问 1-2 个澄清点（例如仓位大小、入场价、止损距离）。\n"
-                    "4) 不要编造数据；以用户消息附带的「当前图表K线数据」为准（与发送追问时屏幕上冻结的图表一致）。\n"
-                    "5) K线棒型描述（上影线/下影线/实体大小/涨跌方向）必须以「K1数据·程序计算」字段中的数值为准，\n"
-                    "   禁止凭记忆或猜测描述棒型特征——程序计算的 upper_wick/lower_wick/body 是唯一可信来源。\n"
+                    "   - 先给结论（可以/不建议/条件允许），再给依据（结构/关键位/信号），"
+                    "再给风险控制（最大亏损、触发条件）。\n"
+                    "3) 如果用户问题信息不足，最多问 1-2 个澄清点"
+                    "（例如仓位大小、入场价、止损距离）。\n"
+                    "4) 不要编造数据；以用户消息附带的「当前图表K线数据」为准"
+                    "（与发送追问时屏幕上冻结的图表一致）。\n"
+                    "5) K线棒型描述（上影线/下影线/实体大小/涨跌方向）"
+                    "必须以「K1数据·程序计算」字段中的数值为准，\n"
+                    "   禁止凭记忆或猜测描述棒型特征——程序计算的 "
+                    "upper_wick/lower_wick/body 是唯一可信来源。\n"
                 ),
             }
         )
@@ -177,6 +201,7 @@ class FreeChatSession:
             meta_stable = {
                 "symbol": raw.get("symbol", ""),
                 "timeframe": raw.get("timeframe", ""),
+                "analysis_time": raw.get("timestamp_local_iso", ""),
                 "bar_count": raw.get("bar_count", 0),
                 "decision_stance": raw.get("decision_stance", ""),
                 "model": (raw.get("ai_provider") or {}).get("model", ""),
@@ -185,8 +210,11 @@ class FreeChatSession:
         s2 = getattr(base_record, "stage2_decision", None)
         ref = {
             "meta": meta_stable,
+            "kline_data": getattr(base_record, "kline_data", None) or [],
             "stage1_diagnosis": s1 or {},
             "stage2_decision": s2 or {},
+            "strategy_files_used": getattr(base_record, "strategy_files_used", None) or [],
+            "experience_loaded": getattr(base_record, "experience_loaded", None) or [],
         }
         prefix.append(
             {
@@ -233,7 +261,9 @@ class FreeChatSession:
             body = round(abs(k1_close - k1_open), 3)
             full_range = round(k1_high - k1_low, 3)
             body_ratio = round(body / full_range, 2) if full_range > 0 else 0
-            direction_zh = "阴线" if k1_close < k1_open else ("阳线" if k1_close > k1_open else "平盘")
+            direction_zh = (
+                "阴线" if k1_close < k1_open else ("阳线" if k1_close > k1_open else "平盘")
+            )
             k1_bar_type = bar_analysis.get("bar_type", "")
             k1_desc = (
                 f"K1（最新已收盘）：{direction_zh}，开={k1_open}，高={k1_high}，"
@@ -241,12 +271,16 @@ class FreeChatSession:
                 f"实体={body}（占比{body_ratio:.0%}），上影={upper_wick}，下影={lower_wick}；"
                 f"程序分类：{k1_bar_type}。"
             )
-        recall_parts.append(f"【上次决策结果】{order_type}" + (f"（{order_dir}）" if order_dir else ""))
+        recall_parts.append(
+            f"【上次决策结果】{order_type}" + (f"（{order_dir}）" if order_dir else "")
+        )
         if k1_desc:
             recall_parts.append(f"【K1数据·程序计算】{k1_desc}")
         if reasoning:
             # Truncate to avoid token bloat; the key facts are already in k1_desc
-            recall_parts.append(f"【决策推理摘要】{reasoning[:600]}" + ("…" if len(reasoning) > 600 else ""))
+            recall_parts.append(
+                f"【决策推理摘要】{reasoning[:600]}" + ("…" if len(reasoning) > 600 else "")
+            )
         if watch_points:
             recall_parts.append("【关注点】" + "；".join(watch_points[:3]))
         recall_content = "\n".join(recall_parts)
@@ -340,7 +374,7 @@ class FreeChatSession:
             },
             cancelled=False,
         )
-        self._pending_writer.append_followup(self._record_id, followup_turn)
+        self._append_followup(followup_turn)
         self._history_full.append({"role": "user", "content": pending.question})
         self._history_full.append(
             {
@@ -394,9 +428,7 @@ class FreeChatSession:
         # ── 2. Resolve reasoning_effort ───────────────────────────────────────
         reasoning_effort = "max"
         if self._settings is not None:
-            reasoning_effort = getattr(
-                self._settings.provider, "reasoning_effort", "max"
-            )
+            reasoning_effort = getattr(self._settings.provider, "reasoning_effort", "max")
 
         # ── 3. Check cancellation before API call ─────────────────────────────
         from pa_agent.ai.deepseek_client import CancelledError
@@ -417,7 +449,7 @@ class FreeChatSession:
                 },
                 cancelled=True,
             )
-            self._pending_writer.append_followup(self._record_id, cancelled_turn)
+            self._append_followup(cancelled_turn)
             raise CancelledError("FreeChatSession.send cancelled before API call")
 
         # ── 4. Call the API (streaming) ───────────────────────────────────────
@@ -445,16 +477,18 @@ class FreeChatSession:
                 },
                 cancelled=True,
             )
-            self._pending_writer.append_followup(self._record_id, cancelled_turn)
+            self._append_followup(cancelled_turn)
             raise
 
         # ── 5. Append to history_full (with reasoning preserved) ──────────────
         self._history_full.append({"role": "user", "content": user_text})
-        self._history_full.append({
-            "role": "assistant",
-            "content": reply.content,
-            "reasoning_content": reply.reasoning_content,
-        })
+        self._history_full.append(
+            {
+                "role": "assistant",
+                "content": reply.content,
+                "reasoning_content": reply.reasoning_content,
+            }
+        )
 
         # ── 6. Accumulate usage in ledger ─────────────────────────────────────
         self._ledger.add(reply.usage)
@@ -475,7 +509,7 @@ class FreeChatSession:
             usage=usage_dict,
             cancelled=False,
         )
-        self._pending_writer.append_followup(self._record_id, followup_turn)
+        self._append_followup(followup_turn)
 
         logger.debug(
             "FreeChatSession.send: turn=%d tokens=%d/%d",
@@ -485,3 +519,12 @@ class FreeChatSession:
         )
 
         return reply
+
+    def _append_followup(self, turn: FollowupTurn) -> None:
+        """Persist a follow-up turn to this session's live or historical sidecar."""
+        if self._followups_path is not None and hasattr(
+            self._pending_writer, "append_followup_to_path"
+        ):
+            self._pending_writer.append_followup_to_path(self._followups_path, turn)
+            return
+        self._pending_writer.append_followup(self._record_id, turn)

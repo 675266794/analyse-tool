@@ -30,6 +30,7 @@ class DecisionMemoryPanel(QWidget):
     """Shows the latest decision and selectable history for a symbol."""
 
     record_activated = pyqtSignal(object)
+    continue_followup_requested = pyqtSignal(object)
     refresh_requested = pyqtSignal()
     favorite_toggled = pyqtSignal(str, bool)
     favorite_activated = pyqtSignal(str)
@@ -55,7 +56,7 @@ class DecisionMemoryPanel(QWidget):
         self._scope.setObjectName("mutedLabel")
         layout.addWidget(self._scope)
 
-        self._cache_summary = QLabel("本地 K 线缓存: 暂无")
+        self._cache_summary = QLabel("本地 K 线缓存：暂无")
         self._cache_summary.setWordWrap(True)
         self._cache_summary.setObjectName("mutedLabel")
         layout.addWidget(self._cache_summary)
@@ -82,9 +83,16 @@ class DecisionMemoryPanel(QWidget):
         self._list = QListWidget()
         self._list.itemDoubleClicked.connect(self._activate_item)
         self._list.itemActivated.connect(self._activate_item)
+        self._list.currentItemChanged.connect(lambda *_: self._refresh_continue_button())
         layout.addWidget(self._list, 1)
 
-        hint = QLabel("双击一条记录可恢复决策与决策树")
+        self._continue_btn = QPushButton("继续追问这次分析")
+        self._continue_btn.setEnabled(False)
+        self._continue_btn.setToolTip("将选中的历史分析记录设为当前追问上下文")
+        self._continue_btn.clicked.connect(self._continue_selected_followup)
+        layout.addWidget(self._continue_btn)
+
+        hint = QLabel("双击一条记录可恢复决策显示；选择记录后可继续追问")
         hint.setObjectName("mutedLabel")
         layout.addWidget(hint)
 
@@ -97,17 +105,17 @@ class DecisionMemoryPanel(QWidget):
     @staticmethod
     def _stats_text(stats: list[Any], *, multiline: bool = True) -> str:
         if not stats:
-            return "本地 K 线缓存: 暂无"
+            return "本地 K 线缓存：暂无"
         separator = "\n" if multiline else "; "
         parts = []
         for item in stats:
             source = f"{item.data_source}/{item.exchange}" if item.exchange else item.data_source
             gaps = f", 可能缺口 {item.possible_gap_count}" if item.possible_gap_count else ""
             parts.append(
-                f"{item.timeframe}: {item.bar_count} 根, "
+                f"{item.timeframe}: {item.bar_count} 根 "
                 f"{item.first_date} → {item.last_date} ({source}{gaps})"
             )
-        return "本地 K 线缓存:\n" + separator.join(parts)
+        return "本地 K 线缓存\n" + separator.join(parts)
 
     def set_memory(
         self,
@@ -138,31 +146,43 @@ class DecisionMemoryPanel(QWidget):
                 ranges = f" · {first} → {last}"
             item = QListWidgetItem(f"★ {favorite} · {total} 根{ranges}")
             item.setData(Qt.ItemDataRole.UserRole, favorite)
-            item.setToolTip("点击切换到该品种; 取消收藏不会删除缓存")
+            item.setToolTip("点击切换到该品种；取消收藏不会删除缓存")
             self._favorites.addItem(item)
 
         self.set_records(symbol, timeframe, records)
+
+    @staticmethod
+    def _entry_record(entry: Any) -> Any:
+        return getattr(entry, "record", entry)
+
+    @staticmethod
+    def _entry_followup_count(entry: Any) -> int:
+        return int(getattr(entry, "followup_count", 0) or 0)
 
     def set_records(self, symbol: str, timeframe: str, records: list[Any]) -> None:
         self._symbol = symbol
         self._scope.setText(f"{symbol or '未选择'} · {timeframe or '全部周期'}")
         self._list.clear()
+        self._refresh_continue_button()
         if not records:
             self._latest.setText("暂无历史决策")
             return
 
-        latest = records[0]
+        latest = self._entry_record(records[0])
         latest_meta = latest.meta
         self._latest.setText(
             f"最近一次 · {latest_meta.timestamp_local_iso}\n{_decision_summary(latest)}"
         )
-        for record in records:
+        for entry in records:
+            record = self._entry_record(entry)
             meta = record.meta
+            followup_count = self._entry_followup_count(entry)
             item = QListWidgetItem(
-                f"{meta.timestamp_local_iso} · {meta.timeframe}\n{_decision_summary(record)}"
+                f"{meta.timestamp_local_iso} · {meta.timeframe} · followups: {followup_count}\n"
+                f"{_decision_summary(record)}"
             )
-            item.setData(Qt.ItemDataRole.UserRole, record)
-            item.setToolTip("双击恢复这次决策")
+            item.setData(Qt.ItemDataRole.UserRole, entry)
+            item.setToolTip("双击恢复这次决策；选择后可继续追问")
             self._list.addItem(item)
 
     def _toggle_favorite(self, checked: bool) -> None:
@@ -177,6 +197,18 @@ class DecisionMemoryPanel(QWidget):
             self.favorite_activated.emit(str(symbol))
 
     def _activate_item(self, item: QListWidgetItem) -> None:
-        record = item.data(Qt.ItemDataRole.UserRole)
+        entry = item.data(Qt.ItemDataRole.UserRole)
+        record = self._entry_record(entry)
         if record is not None:
             self.record_activated.emit(record)
+
+    def _refresh_continue_button(self) -> None:
+        self._continue_btn.setEnabled(self._list.currentItem() is not None)
+
+    def _continue_selected_followup(self) -> None:
+        item = self._list.currentItem()
+        if item is None:
+            return
+        entry = item.data(Qt.ItemDataRole.UserRole)
+        if entry is not None:
+            self.continue_followup_requested.emit(entry)

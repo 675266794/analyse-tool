@@ -4,9 +4,10 @@ from pa_agent.data.base import IndicatorBundle, KlineBar, KlineFrame
 from pa_agent.records.analysis_history import (
     compute_incremental_bar_delta,
     count_new_bars_since_record,
+    list_successful_record_entries,
     list_successful_records,
 )
-from pa_agent.records.schema import AnalysisRecord, RecordMeta
+from pa_agent.records.schema import AnalysisRecord, FollowupTurn, RecordMeta
 
 
 def _record_with_latest(ts_open: float) -> AnalysisRecord:
@@ -117,17 +118,11 @@ def test_list_successful_records_is_scoped_by_symbol_and_timeframe(tmp_path):
     latest = _record_with_latest(3000.0)
     older = _record_with_latest(2000.0).model_copy(
         update={
-            "meta": _record_with_latest(2000.0).meta.model_copy(
-                update={"timestamp_local_ms": 2}
-            )
+            "meta": _record_with_latest(2000.0).meta.model_copy(update={"timestamp_local_ms": 2})
         }
     )
     other_symbol = _record_with_latest(1000.0).model_copy(
-        update={
-            "meta": _record_with_latest(1000.0).meta.model_copy(
-                update={"symbol": "EURUSD"}
-            )
-        }
+        update={"meta": _record_with_latest(1000.0).meta.model_copy(update={"symbol": "EURUSD"})}
     )
     paths = [
         ("latest.json", latest, 30),
@@ -142,9 +137,7 @@ def test_list_successful_records_is_scoped_by_symbol_and_timeframe(tmp_path):
 
         os.utime(path, (mtime, mtime))
 
-    records = list_successful_records(
-        symbol="XAUUSD", timeframe="1h", directory=tmp_path
-    )
+    records = list_successful_records(symbol="XAUUSD", timeframe="1h", directory=tmp_path)
 
     assert [record.kline_data[0]["ts_open"] for record in records] == [3000.0, 2000.0]
 
@@ -157,9 +150,7 @@ def test_list_successful_records_skips_failed_and_honours_limit(tmp_path):
         import os
 
         os.utime(path, (index + 1, index + 1))
-    failed = _record_with_latest(99.0).model_copy(
-        update={"exception": {"type": "test"}}
-    )
+    failed = _record_with_latest(99.0).model_copy(update={"exception": {"type": "test"}})
     failed_path = tmp_path / "failed.json"
     failed_path.write_text(failed.model_dump_json(), encoding="utf-8")
     import os
@@ -169,3 +160,29 @@ def test_list_successful_records_skips_failed_and_honours_limit(tmp_path):
     records = list_successful_records(symbol="XAUUSD", directory=tmp_path, limit=2)
 
     assert [record.kline_data[0]["ts_open"] for record in records] == [2.0, 1.0]
+
+
+def test_list_successful_record_entries_include_path_and_followup_count(tmp_path):
+    record = _record_with_latest(1000.0)
+    record_path = tmp_path / "entry.json"
+    record_path.write_text(record.model_dump_json(), encoding="utf-8")
+    followup = FollowupTurn(
+        turn=1,
+        ts_ms=1,
+        user="Q",
+        ai_content="A",
+        ai_reasoning=None,
+        usage={},
+        cancelled=False,
+    )
+    (tmp_path / "entry.followups.jsonl").write_text(
+        followup.model_dump_json() + "\n",
+        encoding="utf-8",
+    )
+
+    entries = list_successful_record_entries(symbol="XAUUSD", directory=tmp_path)
+
+    assert len(entries) == 1
+    assert entries[0].path == record_path
+    assert entries[0].record.meta.symbol == "XAUUSD"
+    assert entries[0].followup_count == 1

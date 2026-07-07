@@ -15,6 +15,12 @@ It exists for users who want to ask ChatGPT manually after a PA_Agent analysis h
 7. Click `导入追问回答`.
 8. PA_Agent imports the clipboard answer, displays it in the follow-up chat panel, and saves it to the existing `.followups.jsonl` sidecar record.
 
+## Historical Record Follow-up
+
+Manual AI Mode also works after opening a historical record from Decision Memory. Click `继续追问这次分析`, type a follow-up question, and PA_Agent builds the manual prompt from the selected historical record instead of the current live chart session.
+
+The prompt includes the historical record's symbol, timeframe, analysis time, saved K-line data, Stage 1 diagnosis, Stage 2 decision, strategy files, experience entries, existing follow-up history, and the latest question. Paste it into ChatGPT, copy the natural-language answer, then click `导入追问回答`. The answer is appended to that record's `.followups.jsonl` file.
+
 ## Important Notes
 
 - Manual follow-up mode does not call an external AI API for follow-up chat.

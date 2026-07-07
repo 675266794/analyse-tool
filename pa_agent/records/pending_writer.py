@@ -6,6 +6,7 @@ File naming convention:
 
 Disk failures are logged and emitted to the event bus but never propagated.
 """
+
 from __future__ import annotations
 
 import json
@@ -48,6 +49,7 @@ class PendingWriter:
     ) -> None:
         if pending_dir is None:
             from pa_agent.config.paths import RECORDS_PENDING_DIR
+
             pending_dir = RECORDS_PENDING_DIR
 
         self._pending_dir = pending_dir
@@ -103,12 +105,27 @@ class PendingWriter:
         e.g. ``"2026-05-18_14-00-13_XAUUSD_1h"``.
         """
         path = self._pending_dir / f"{record_id}.followups.jsonl"
+        self.append_followup_to_path(path, turn)
+
+    def append_followup_to_path(self, path: Path, turn: FollowupTurn) -> None:
+        """Append a follow-up turn to an explicit sidecar path."""
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._handle_disk_error(exc, path)
+            return
         line = json.dumps(turn.model_dump(), ensure_ascii=False)
         try:
             with path.open("a", encoding="utf-8") as fh:
                 fh.write(line + "\n")
         except OSError as exc:
             self._handle_disk_error(exc, path)
+
+    def append_followup_for_record_path(self, record_path: Path, turn: FollowupTurn) -> None:
+        """Append a follow-up next to a concrete analysis record JSON file."""
+        from pa_agent.records.followup_context import followups_path_for_record_path
+
+        self.append_followup_to_path(followups_path_for_record_path(record_path), turn)
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -147,13 +164,9 @@ class PendingWriter:
 
     def _handle_disk_error(self, exc: OSError, path: Path) -> None:
         """Log the error and optionally emit to the event bus."""
-        self._logger.error(
-            "PendingWriter: disk error writing %s: %s", path, exc
-        )
+        self._logger.error("PendingWriter: disk error writing %s: %s", path, exc)
         if self._event_bus is not None:
             try:
                 self._event_bus.emit("disk_error", {"path": str(path), "error": str(exc)})
             except Exception as bus_exc:  # noqa: BLE001
-                self._logger.error(
-                    "PendingWriter: event_bus emit failed: %s", bus_exc
-                )
+                self._logger.error("PendingWriter: event_bus emit failed: %s", bus_exc)
